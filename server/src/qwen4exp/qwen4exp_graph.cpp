@@ -2136,8 +2136,12 @@ static int build_pipelined_layers(Qwen4ExpLayerBuilder & lb, int64_t pos0, int64
         st.inp_emb = ggml_view_2d(ctx, emb_rows, w.n_embd, st.T, emb_rows->nb[1], (st.pos0 - pos0) * emb_rows->nb[1]);
         st.positions = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 4 * st.T);
         ggml_set_input(st.positions);
-        st.seq_positions = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, st.T);
-        ggml_set_input(st.seq_positions);
+        // Only QSA reads token indices; a dense stream never consumes this input,
+        // and ggml gives an unread input no buffer (uploading it would assert).
+        if (st.qsa != QSA_DENSE) {
+            st.seq_positions = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, st.T);
+            ggml_set_input(st.seq_positions);
+        }
         if (lb.cache.kvflash) {
             st.kv_row = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, st.T);
             ggml_set_input(st.kv_row);
@@ -2235,7 +2239,7 @@ static void upload_pipeline_inputs(const std::vector<Qwen4ExpStream> & streams, 
         }
         ggml_backend_tensor_set(st.inp_emb, emb.data() + (size_t) t0 * w.n_embd, 0, sizeof(float) * w.n_embd * st.T);
         ggml_backend_tensor_set(st.positions, sp.data(), 0, sizeof(int32_t) * 4 * st.T);
-        ggml_backend_tensor_set(st.seq_positions, sp.data() + 4 * st.T, 0, sizeof(int32_t) * st.T);
+        if (st.seq_positions) ggml_backend_tensor_set(st.seq_positions, sp.data() + 4 * st.T, 0, sizeof(int32_t) * st.T);
         if (st.kv_row) ggml_backend_tensor_set(st.kv_row, sp.data() + 5 * st.T, 0, sizeof(int32_t) * st.T);
         if (st.mask) {
             const int64_t cols = st.mask->ne[0];
@@ -2948,7 +2952,7 @@ static void upload_graph_inputs(const Qwen4ExpCache & cache, ggml_tensor * inp_e
             ggml_backend_tensor_set(ple_in, ple.data(), 0, sizeof(float) * ple.size());
         }
     }
-    ggml_backend_tensor_set(seq_positions, seq.data(), 0, sizeof(int32_t) * seq.size());
+    if (seq_positions) ggml_backend_tensor_set(seq_positions, seq.data(), 0, sizeof(int32_t) * seq.size());
     for (int64_t t = 0; t < (int64_t) rows.size(); ++t) {
         const int32_t p = (int32_t) (pos0 + t + rope_delta);
         if (rows[t].mask) {
@@ -3165,8 +3169,14 @@ static Qwen4ExpForwardResult forward_impl(ggml_backend_t backend,
         emb_rows = inp_emb;
         positions = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 4 * T);
         ggml_set_input(positions);
-        seq_positions = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, T);
-        ggml_set_input(seq_positions);
+        // Only QSA reads token indices; a dense graph never consumes this input,
+        // and ggml gives an unread input no buffer (uploading it would assert).
+        bool needs_seq_positions = qsa != QSA_DENSE;
+        for (int64_t span : row_spans) needs_seq_positions = needs_seq_positions || span == 0;
+        if (needs_seq_positions) {
+            seq_positions = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, T);
+            ggml_set_input(seq_positions);
+        }
         if (use_stable_graph || cache.kvflash) {
             kv_row = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, T);
             ggml_set_input(kv_row);
