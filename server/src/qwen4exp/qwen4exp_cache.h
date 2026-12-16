@@ -52,6 +52,7 @@ struct Qwen4ExpDecodeWorkspace {
     ggml_cgraph * gf = nullptr;
     ggml_tensor * inp_emb = nullptr;
     ggml_tensor * positions = nullptr;
+    ggml_tensor * seq_positions = nullptr;   // I32[T]: token indices for QSA decode ids (image M-RoPE rows differ)
     ggml_tensor * mask = nullptr;     // T=1 dense; verify rows keep their own (row_inputs)
     ggml_tensor * ple_in = nullptr;
     ggml_tensor * hidden_in = nullptr;   // MTP draft rank 0: the trunk hidden rows

@@ -284,6 +284,7 @@ struct Qwen4ExpWeights {
 
     int32_t eos_id      = -1;
     int32_t eos_chat_id = -1;
+    int32_t image_pad_id = -1;  // "<|image_pad|>", for --mmproj image input
 };
 
 // Clears the MTP sidecar layer and its six projection/head pointers so neither can outlive the ggml_context

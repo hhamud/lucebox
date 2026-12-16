@@ -9,6 +9,7 @@
 #include "common/prompt_lookup.h"
 #include "pflash/pflash_drafter.h"
 #include "placement/placement_config.h"
+#include "qwen35/qwen35_vision.h"
 
 #include "qwen4exp_internal.h"
 #include "qwen4exp_cache.h"
@@ -27,11 +28,14 @@
 namespace luce::common {
 
 struct Qwen4ExpChunkPlan;
+class Qwen35ImagePrompt;
+struct Qwen35ImageRows;
 
 struct Qwen4ExpBackendConfig {
     std::string     model_path;
     std::optional<std::string> draft_path; // MTP sidecar; absent = auto-discover
     std::optional<std::string> ple_path;   // standalone PLE (engram) table GGUF; absent = from model shards
+    std::string     mmproj_path;           // vision projector; empty = text only
     int             verify_width = 0;     // 0 = adaptive, 1 = off, 2..8 = fixed
     DevicePlacement device;
     // Split mode: routed experts on this device; dense work, KV and the hot
@@ -76,6 +80,17 @@ public:
 
     GenerateResult generate_impl(const GenerateRequest & req,
                                  const DaemonIO & io) override;
+
+    // Image input (--mmproj): requests with images encode through the shared
+    // Qwen3-VL vision tower and prefill with the image rows over the pad tokens.
+    bool supports_images() const override { return image_input_; }
+    std::string image_placeholder() const override;
+    ImagePrepareStatus prepare_images(std::vector<int32_t> & tokens,
+                                      std::vector<EncodedImage> images,
+                                      uint64_t context_capacity,
+                                      uint64_t output_reserve,
+                                      ImagePromptHandle & payload,
+                                      std::string & error) const override;
 
     bool snapshot_save(int slot) override;
     bool snapshot_save_deferred(int slot) override;
@@ -164,6 +179,8 @@ private:
     bool load_target();
     bool load_hot_experts();
     void release_target();
+    bool load_vision();
+    bool encode_images(const Qwen35ImagePrompt & prompt, Qwen35ImageRows & rows, std::string & error);
     ggml_backend_t snap_backend_ = nullptr; // prefix snapshot storage: the target, or snap_host_ (see load_target)
     ggml_backend_t snap_host_ = nullptr;    // system memory beside a GPU with its own; null on gfx1151
     bool snapshots_device_ = false;         // LUCE_Q4_SNAPSHOT_DEVICE=1: snapshots may take the target (load_target)
@@ -185,6 +202,15 @@ private:
     // The snapshots' disk layout (qwen4exp_disk_layout), taken when the cache is made: they outlive a released cache.
     std::string disk_layout_;
     int live_slot_ = -1;
+    // Vision projector, loaded next to the target weights when --mmproj is set.
+    std::unique_ptr<vision::Qwen35VisionTower> vision_;  // released while parked/released
+    vision::Qwen35VisionConfig vision_config_;
+    // Fixed after init(); read by prepare_images() on request threads.
+    bool image_input_ = false;
+    // Rotary position minus KV position for the sequence being decoded:
+    // negative after an image prompt, zero for text.
+    int rope_delta_ = 0;
+    bool last_request_had_images_ = false;
     std::vector<int32_t> tokens_;
     std::vector<float> logits_;
     Qwen4ExpBackendConfig cfg_;

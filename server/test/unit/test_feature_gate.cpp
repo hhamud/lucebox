@@ -856,6 +856,12 @@ void test_feature_gate_vision_projector_by_architecture() {
         CHECK(!gate_result(args, arch, PlacementBackend::Cuda).empty());
     }
     CHECK(gate_result(args, "qwen35", PlacementBackend::Hip).empty());
+    CHECK(gate_result(args, "qwen4exp", PlacementBackend::Hip).empty());
+    CHECK(gate_result(args, "qwen4exp", PlacementBackend::Cuda).empty());
+    // qwen4exp's concurrent full-cache engine has no image payload path yet.
+    args.max_concurrency = 2;
+    CHECK(!gate_result(args, "qwen4exp", PlacementBackend::Hip).empty());
+    args.max_concurrency = 1;
     CHECK(!gate_result(args, "laguna", PlacementBackend::Hip).empty());
     // Batched DeepSeek serving takes images through the paged engine only.
     args.max_concurrency = 4;
@@ -871,6 +877,12 @@ void test_feature_gate_vision_projector_by_architecture() {
     encoder.gpu = 0;
     args.mmproj_device = encoder;
     CHECK(!gate_result(args, "deepseek41", PlacementBackend::Hip).empty());
+    // Only DeepSeek4 has a separate vision-encoder GPU; qwen4exp keeps it on the target.
+    args.paged_attention = false;
+    args.max_concurrency = 1;
+    encoder.gpu = 1;
+    args.mmproj_device = encoder;
+    CHECK(!gate_result(args, "qwen4exp", PlacementBackend::Hip).empty());
 }
 
 void test_feature_gate_kvflash_requires_reading_arch() {

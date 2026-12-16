@@ -75,6 +75,9 @@ struct Qwen4ExpInputs {
     bool ok = false;
     std::vector<float> emb, ple;
     std::vector<int32_t> ple_prev;
+    // Optional M-RoPE positions for this chunk, section-major [4 * n_tokens].
+    // Empty: sequential positions starting at pos0. Image prompts set it.
+    std::vector<int32_t> rope_pos;
 };
 Qwen4ExpInputs qwen4exp_prepare_inputs(const Qwen4ExpWeights & w,
     const int32_t * tokens, int n_tokens, const std::vector<int32_t> & ple_prev);
@@ -137,7 +140,8 @@ Qwen4ExpForwardResult qwen4exp_forward(ggml_backend_t backend,
                                        bool verify = false,
                                        bool mtp_prefill = false,
                                        const Qwen4ExpInputs * inputs = nullptr,
-                                       Qwen4ExpRowOutputs * out_rows = nullptr);
+                                       Qwen4ExpRowOutputs * out_rows = nullptr,
+                                       int rope_delta = 0);
 
 // LUCE_Q4_INDEXER_RECALL: the QSA indexer's top-k block picks for the queries a prompt forward captured
 // (Qwen4ExpCache::recall_q), ids [layer][query][budget]; each query sits at position pos0 + its index. Pools the
@@ -245,7 +249,7 @@ bool qwen4exp_mtp_step(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4E
                        std::vector<float> & logits, Qwen4ExpMtpStep & step,
                        const std::function<void(std::vector<int32_t> &)> & on_drafts = {},
                        const int32_t * lookup_drafts = nullptr, int n_lookup = 0,
-                       Qwen4ExpRows rows = Qwen4ExpRows::all, int top_n = 0);
+                       Qwen4ExpRows rows = Qwen4ExpRows::all, int top_n = 0, int rope_delta = 0);
 
 // Decode one next token for each independent slot. `caches[s]` owns that
 // sequence's KV and recurrent state; `tokens[s]` and `positions[s]` are never

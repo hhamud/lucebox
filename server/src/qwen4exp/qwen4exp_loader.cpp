@@ -47,6 +47,18 @@ namespace {
 
 constexpr const char * kArch = "qwen4exp";
 
+// Id of the vocabulary entry spelled exactly `text`, or -1. Searched from the
+// end, where the added special tokens live.
+int32_t find_token_id(const gguf_context * g, const char * text) {
+    const int64_t key = gguf_find_key(g, "tokenizer.ggml.tokens");
+    if (key < 0 || gguf_get_kv_type(g, key) != GGUF_TYPE_ARRAY ||
+        gguf_get_arr_type(g, key) != GGUF_TYPE_STRING) return -1;
+    for (size_t i = gguf_get_arr_n(g, key); i-- > 0;) {
+        if (std::strcmp(gguf_get_arr_str(g, key, i), text) == 0) return (int32_t) i;
+    }
+    return -1;
+}
+
 // Read an int-valued array whose element type may be INT32 or UINT32.
 std::vector<int32_t> get_i32_array(const gguf_context * g,
                                    const std::string & key) {
@@ -976,6 +988,7 @@ bool load_qwen4exp_gguf(const std::string & path, ggml_backend_t backend,
     const uint32_t eot = get_u32_or(gctx, "tokenizer.ggml.eot_token_id", missing_token);
     out.eos_id = eos == missing_token ? -1 : static_cast<int32_t>(eos);
     out.eos_chat_id = eot == missing_token ? -1 : static_cast<int32_t>(eot);
+    out.image_pad_id = find_token_id(gctx, "<|image_pad|>");
 
     out.layers.assign(n_layer, Qwen4ExpLayer{});
 

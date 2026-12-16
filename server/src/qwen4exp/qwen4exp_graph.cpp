@@ -1024,7 +1024,8 @@ static ggml_tensor * build_qsa_attn(ggml_context * c, ggml_tensor * cur,
         ggml_tensor * Q, ggml_tensor * Kf, ggml_tensor * Vf,
         const Qwen4ExpLayer & L, const Qwen4ExpWeights & w, int64_t ratio,
         ggml_tensor * positions, int64_t kv_start,
-        ggml_tensor * pooled, int64_t nb, bool packed, const Qwen4ExpQsaRow * ws = nullptr) {
+        ggml_tensor * pooled, int64_t nb, bool packed, const Qwen4ExpQsaRow * ws = nullptr,
+        ggml_tensor * seq_positions = nullptr) {
     const int64_t idim   = w.indexer_head_size;
     const int64_t r      = ratio;
     const int64_t T      = cur->ne[1];
@@ -1064,9 +1065,13 @@ static ggml_tensor * build_qsa_attn(ggml_context * c, ggml_tensor * cur,
     // The loader admits ratio 4 only and the cache keeps positions below 2^24,
     // the exact domain of the integer cell-id kernel.
     // A KVFlash pool maps the position-sorted ids to its rows, so the keys are read in the same order.
+    // QSA blocks are token-index blocks: image rows carry M-RoPE positions whose
+    // temporal section differs from the token index, so seq_positions (when
+    // present) is what the kernel filters and maps with.
+    ggml_tensor * qpos = seq_positions ? seq_positions : positions;
     ggml_tensor * ids = ws && ws->chunk_rows
-        ? ggml_qsa_decode_ids_paged(c, blocks, ggml_view_1d(c, positions, T, 0), (int) r, ws->chunk_rows, ws->chunk_tokens)
-        : ggml_qsa_decode_ids(c, blocks, ggml_view_1d(c, positions, T, 0), (int) r);
+        ? ggml_qsa_decode_ids_paged(c, blocks, ggml_view_1d(c, qpos, T, 0), (int) r, ws->chunk_rows, ws->chunk_tokens)
+        : ggml_qsa_decode_ids(c, blocks, ggml_view_1d(c, qpos, T, 0), (int) r);
 
     ggml_tensor * q3 = !packed && T == 1
         ? ggml_permute(c, Q, 0, 2, 1, 3)
@@ -1176,7 +1181,8 @@ ggml_tensor * build_full_attn(ggml_context * c, ggml_cgraph * gf, ggml_tensor * 
                               // by kv_row, and copy this forward's indexer queries into `recall_q` ([idim, nih, >= T]).
                               bool raw_by_pos = false, ggml_tensor * recall_q = nullptr,
                               const Qwen4ExpQsaRow * pool_prompt = nullptr,
-                              ggml_tensor * cur_q8 = nullptr) {
+                              ggml_tensor * cur_q8 = nullptr,
+                              ggml_tensor * seq_positions = nullptr) {
     const int64_t D      = w.n_embd_head_k;   // 256
     const int64_t Hq     = w.n_head;          // 24
     const int64_t Hk     = w.n_head_kv;       // 2
@@ -1254,8 +1260,10 @@ ggml_tensor * build_full_attn(ggml_context * c, ggml_cgraph * gf, ggml_tensor * 
     ggml_tensor * kraw = nullptr;
     if (indexer_raw) {
         kraw = mm(c, L.indexer_k_proj, cur);   // [idim, T]
-        GGML_ASSERT(!raw_by_pos || (positions && positions->ne[0] == 4 * T));
-        ggml_tensor * raw_rows = raw_by_pos ? ggml_view_1d(c, positions, T, 0) : kv_row;   // section 0 = the positions
+        GGML_ASSERT(!raw_by_pos || ((positions && positions->ne[0] == 4 * T) ||
+                                   (seq_positions && seq_positions->ne[0] == T)));
+        ggml_tensor * raw_rows = raw_by_pos
+            ? (seq_positions ? seq_positions : ggml_view_1d(c, positions, T, 0)) : kv_row;   // token indices
         ggml_tensor * raw_write = raw_rows
             ? ggml_set_rows(c, indexer_raw, kraw, raw_rows)
             : ggml_cpy(c, kraw, ggml_view_2d(c, indexer_raw, kraw->ne[0], T, indexer_raw->nb[1],
@@ -1287,7 +1295,8 @@ ggml_tensor * build_full_attn(ggml_context * c, ggml_cgraph * gf, ggml_tensor * 
             ggml_tensor * Kr = ggml_view_3d(c, k_cache, D, qsa_span, Hk, k_cache->nb[1], k_cache->nb[2], 0);
             ggml_tensor * Vr = ggml_view_3d(c, v_cache, D, qsa_span, Hk, v_cache->nb[1], v_cache->nb[2], 0);
             attn = build_qsa_attn(c, cur, Q, Kr, Vr, L, w, ratio, positions, pos0,
-                ggml_view_3d(c, pooled, pooled->ne[0], nb, 1, pooled->nb[1], pooled->nb[2], 0), nb, false, &in);
+                ggml_view_3d(c, pooled, pooled->ne[0], nb, 1, pooled->nb[1], pooled->nb[2], 0), nb, false, &in,
+                seq_positions);
         }
         for (int64_t t = 0; !at_once && t < T; ++t) {
             const Qwen4ExpAttnRow & row = (*rows)[t];
@@ -1304,10 +1313,12 @@ ggml_tensor * build_full_attn(ggml_context * c, ggml_cgraph * gf, ggml_tensor * 
             } else {
                 const int64_t nb = qsa_ws ? qsa_ws->qsa_blocks : span / ratio;
                 const Qwen4ExpQsaRow in = qsa_ws ? qsa_row(c, *qsa_ws, t, T) : Qwen4ExpQsaRow{};
+                ggml_tensor * row_seq = seq_positions
+                    ? ggml_view_1d(c, seq_positions, 1, (size_t) t * sizeof(int32_t)) : nullptr;
                 a = build_qsa_attn(c, ggml_view_2d(c, cur, cur->ne[0], 1, cur->nb[1], (size_t) t * cur->nb[1]), q, Kr, Vr,
                     L, w, ratio, row.positions, pos0 + t,
                     ggml_view_3d(c, pooled, pooled->ne[0], nb, 1, pooled->nb[1], pooled->nb[2], 0), nb, false,
-                    qsa_ws ? &in : nullptr);
+                    qsa_ws ? &in : nullptr, row_seq);
             }
             attn = attn ? ggml_concat(c, attn, a, 2) : a;
         }
@@ -1327,7 +1338,7 @@ ggml_tensor * build_full_attn(ggml_context * c, ggml_cgraph * gf, ggml_tensor * 
         if (pool_prompt) {
             // A pool's prompt chunk: ids are arena rows of the whole (zero-initialized) pool, so nothing is padded.
             attn = build_qsa_attn(c, cur, Q, K_full, V_full, L, w, ratio, positions, pos0, pooled, n_after,
-                                  qsa == QSA_PREFILL, pool_prompt);
+                                  qsa == QSA_PREFILL, pool_prompt, seq_positions);
         } else if (qsa == QSA_PREFILL) {
             // Pad K/V to a multiple of lcm(4, ratio) for the packed prefill kernel.
             const int64_t qsa_step = (ratio % 4 == 0) ? ratio : (ratio % 2 == 0 ? ratio * 2 : ratio * 4);
@@ -1349,11 +1360,12 @@ ggml_tensor * build_full_attn(ggml_context * c, ggml_cgraph * gf, ggml_tensor * 
             ggml_tensor * V_pad = (kv_pad != kv_len)
                 ? ggml_view_3d(c, v_cache, D, kv_pad, Hk, v_cache->nb[1], v_cache->nb[2], 0) : V_full;
             attn = build_qsa_attn(c, cur, Q, K_pad, V_pad, L, w, ratio, positions,
-                                  pos0, pooled, n_after, true);
+                                  pos0, pooled, n_after, true, nullptr, seq_positions);
         } else {
             const Qwen4ExpQsaRow in = qsa_ws ? qsa_row(c, *qsa_ws, 0, T) : Qwen4ExpQsaRow{};
             attn = build_qsa_attn(c, cur, Q, K_full, V_full, L, w, ratio, positions,
-                                  pos0, pooled, qsa_ws ? qsa_ws->qsa_blocks : n_after, false, qsa_ws ? &in : nullptr);
+                                  pos0, pooled, qsa_ws ? qsa_ws->qsa_blocks : n_after, false, qsa_ws ? &in : nullptr,
+                                  seq_positions);
         }
     } else {
         // The padded cache tail is zero-initialized and excluded by the causal mask,
@@ -1846,7 +1858,8 @@ struct Qwen4ExpStream {
     int64_t T = 0, pos0 = 0, layer_T = 0;
     Qwen4ExpQsaMode qsa = QSA_DENSE;
     int n_pooled = 0;
-    ggml_tensor * inp_emb = nullptr, * positions = nullptr, * mask = nullptr, * ple_in = nullptr;
+    ggml_tensor * inp_emb = nullptr, * positions = nullptr, * seq_positions = nullptr;
+    ggml_tensor * mask = nullptr, * ple_in = nullptr;
     ggml_tensor * kv_row = nullptr;   // KVFlash: the rows its positions are written to
     ggml_tensor * res_hc = nullptr, * xn_next = nullptr, * inject = nullptr, * routed = nullptr;
     Qwen4ExpMoeRoute route;
@@ -1862,7 +1875,8 @@ struct Qwen4ExpLayerInputs {
     int64_t pos0 = 0, kv_len = 0;
     int n_pooled = 0;
     Qwen4ExpQsaMode qsa = QSA_DENSE;
-    ggml_tensor * positions = nullptr, * mask = nullptr, * ple_in = nullptr, * kv_row = nullptr;
+    ggml_tensor * positions = nullptr, * seq_positions = nullptr;
+    ggml_tensor * mask = nullptr, * ple_in = nullptr, * kv_row = nullptr;
 };
 
 // A layer's attention output, injection and residual, every row: the MTP hidden's FFN half runs on them.
@@ -1971,7 +1985,7 @@ struct Qwen4ExpLayerBuilder {
                                                           cache.recall_q[fi]->ne[2] - cache.recall_q_n,
                                                           cache.recall_q[fi]->nb[1], cache.recall_q[fi]->nb[2],
                                                           (size_t) cache.recall_q_n * cache.recall_q[fi]->nb[2])
-                                           : nullptr, pool_prompt, cur_q8);
+                                           : nullptr, pool_prompt, cur_q8, b.seq_positions);
             });
         }
         const int li = lin_idx[il];
@@ -2122,6 +2136,8 @@ static int build_pipelined_layers(Qwen4ExpLayerBuilder & lb, int64_t pos0, int64
         st.inp_emb = ggml_view_2d(ctx, emb_rows, w.n_embd, st.T, emb_rows->nb[1], (st.pos0 - pos0) * emb_rows->nb[1]);
         st.positions = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 4 * st.T);
         ggml_set_input(st.positions);
+        st.seq_positions = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, st.T);
+        ggml_set_input(st.seq_positions);
         if (lb.cache.kvflash) {
             st.kv_row = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, st.T);
             ggml_set_input(st.kv_row);
@@ -2139,7 +2155,7 @@ static int build_pipelined_layers(Qwen4ExpLayerBuilder & lb, int64_t pos0, int64
     auto stage_r = [&](Qwen4ExpStream & st, int il) {
         ggml_tensor * inject = nullptr;
         ggml_tensor * cur = lb.attn_half(il, { st.pos0, qwen4exp_attn_rows(lb.cache, st.pos0 + st.T), st.n_pooled,
-                                               st.qsa, st.positions, st.mask, st.ple_in, st.kv_row },
+                                               st.qsa, st.positions, st.seq_positions, st.mask, st.ple_in, st.kv_row },
                                          st.res_hc, st.xn_next, inject);
         st.layer_T = st.T;
         if (il == w.n_layer - 1) {
@@ -2193,21 +2209,34 @@ static void upload_pool_prompt(const Qwen4ExpCache & cache, const Qwen4ExpQsaRow
     if (in.hide->buffer) ggml_backend_tensor_set(in.hide, hide.data(), 0, hide.size() * sizeof(float));
 }
 
-// The streams' inputs: embeddings, M-RoPE positions (section-major), the K/V rows (KVFlash), the causal masks over
-// each stream's prefix and the PLE rows.
+// The streams' inputs: embeddings, M-RoPE positions (section-major), token indices (for QSA)
+// the K/V rows (KVFlash), the causal masks over each stream's prefix and the PLE rows.
 static void upload_pipeline_inputs(const std::vector<Qwen4ExpStream> & streams, const Qwen4ExpWeights & w,
                                    const Qwen4ExpCache & cache, const std::vector<float> & emb,
-                                   const std::vector<float> & ple) {
+                                   const std::vector<float> & ple, const int32_t * rope_pos, int rope_delta) {
+    int64_t total_T = 0;
+    for (const Qwen4ExpStream & st : streams) total_T += st.T;
     int64_t t0 = 0;
     for (const Qwen4ExpStream & st : streams) {
-        std::vector<int32_t> sp((size_t) 5 * st.T, 0);   // the M-RoPE sections, then the K/V rows
+        // The M-RoPE sections, then the token indices, then the K/V rows.
+        std::vector<int32_t> sp((size_t) 6 * st.T, 0);
         for (int64_t i = 0; i < st.T; ++i) {
-            sp[(size_t) i] = sp[(size_t) (st.T + i)] = sp[(size_t) (2 * st.T + i)] = (int32_t) (st.pos0 + i);
-            sp[(size_t) (4 * st.T + i)] = qwen4exp_kv_row(cache, st.pos0 + i);
+            const int32_t seq = (int32_t) (st.pos0 + i);
+            if (rope_pos) {
+                for (int section = 0; section < 4; ++section) {
+                    sp[(size_t) (section * st.T + i)] = rope_pos[section * total_T + t0 + i];
+                }
+            } else {
+                const int32_t p = seq + rope_delta;
+                sp[(size_t) i] = sp[(size_t) (st.T + i)] = sp[(size_t) (2 * st.T + i)] = p;
+            }
+            sp[(size_t) (4 * st.T + i)] = seq;
+            sp[(size_t) (5 * st.T + i)] = qwen4exp_kv_row(cache, seq);
         }
         ggml_backend_tensor_set(st.inp_emb, emb.data() + (size_t) t0 * w.n_embd, 0, sizeof(float) * w.n_embd * st.T);
         ggml_backend_tensor_set(st.positions, sp.data(), 0, sizeof(int32_t) * 4 * st.T);
-        if (st.kv_row) ggml_backend_tensor_set(st.kv_row, sp.data() + 4 * st.T, 0, sizeof(int32_t) * st.T);
+        ggml_backend_tensor_set(st.seq_positions, sp.data() + 4 * st.T, 0, sizeof(int32_t) * st.T);
+        if (st.kv_row) ggml_backend_tensor_set(st.kv_row, sp.data() + 5 * st.T, 0, sizeof(int32_t) * st.T);
         if (st.mask) {
             const int64_t cols = st.mask->ne[0];
             std::vector<ggml_fp16_t> sm((size_t) cols * st.T);
@@ -2280,6 +2309,7 @@ struct Qwen4ExpStableInputs {
     bool queued = false;  // split mode: uploads queued on the target stream, not yet waited for
     bool qsa = false;     // the graph attends QSA rows through runtime inputs
     int64_t pos0 = 0, T = 0, kv_len = 0;
+    int rope_delta = 0;   // rotary position minus KV position for this sequence
     int max_ctx = 0;
     const std::vector<float> * emb = nullptr, * ple = nullptr;
     std::vector<float> qsa_visibility;
@@ -2334,7 +2364,7 @@ static void fill_stable_qsa(Qwen4ExpStableInputs & in, int64_t blocks) {
         int32_t * p = &in.qsa_params[10 * s];
         for (int i = 0; i < 4; ++i) p[1 + i] = (int32_t) (4 * (done ? block : last) + i);
         p[5] = done ? (int32_t) block : (in.max_ctx + 3) / 4;
-        p[6] = p[7] = p[8] = p[1];
+        p[6] = p[7] = p[8] = p[1] + in.rope_delta;
     }
 }
 
@@ -2356,12 +2386,14 @@ static void upload_stable_qsa(Qwen4ExpStableInputs & in, const Qwen4ExpDecodeWor
 // row's positions, QSA.
 static void upload_stable_inputs(Qwen4ExpStableInputs & in, const Qwen4ExpDecodeWorkspace & ws) {
     const int64_t T = in.T, pos0 = in.pos0;
-    in.i32.assign((size_t) 9 * T, 0);
-    int32_t * pos = in.i32.data(), * rows = pos + 4 * T, * row_pos = rows + T;
+    in.i32.assign((size_t) 10 * T, 0);
+    int32_t * pos = in.i32.data(), * seq = pos + 4 * T, * rows = seq + T, * row_pos = rows + T;
     for (int64_t i = 0; i < T; ++i) {
-        pos[i] = pos[T + i] = pos[2 * T + i] = (int32_t) (pos0 + i);
+        const int32_t rope = (int32_t) (pos0 + i + in.rope_delta);
+        pos[i] = pos[T + i] = pos[2 * T + i] = rope;
+        seq[i] = (int32_t) (pos0 + i);
         rows[i] = qwen4exp_kv_row(*in.cache, pos0 + i);
-        row_pos[4 * i] = row_pos[4 * i + 1] = row_pos[4 * i + 2] = (int32_t) (pos0 + i);
+        row_pos[4 * i] = row_pos[4 * i + 1] = row_pos[4 * i + 2] = rope;
     }
     int64_t mask_elems = ws.mask ? ws.kv_bucket : 0;
     for (int64_t span : ws.row_spans) mask_elems += span;
@@ -2369,6 +2401,7 @@ static void upload_stable_inputs(Qwen4ExpStableInputs & in, const Qwen4ExpDecode
     ggml_fp16_t * m = in.mask.data();
     in.set(ws.inp_emb, in.emb->data(), sizeof(float) * in.emb->size());
     in.set(ws.positions, pos, sizeof(int32_t) * 4 * T);
+    if (ws.seq_positions) in.set(ws.seq_positions, seq, sizeof(int32_t) * T);
     in.set(ws.kv_row, rows, sizeof(int32_t) * T);
     if (ws.ple_in) in.set(ws.ple_in, in.ple->data(), sizeof(float) * in.ple->size());
     if (ws.mask) {
@@ -2861,20 +2894,30 @@ static bool allocate_graph(ggml_backend_t backend, const Qwen4ExpWeights & w, Qw
 }
 
 // A rebuilt (not retained) graph's inputs: the embeddings, the M-RoPE positions (section-major [s*T + i]: 0..2 carry
-// the position, 3 is zero), the K/V rows (KVFlash), the causal mask over mask_len keys, the PLE rows (into the host
-// ring when `ring` placed them there), and each verify row's mask or positions.
+// the position, 3 is zero), the token indices (QSA decode ids), the K/V rows (KVFlash), the causal mask over mask_len
+// keys, the PLE rows (into the host ring when `ring` placed them there), and each verify row's mask or positions.
+// `rope_pos`, when set, is this chunk's M-RoPE positions [4 * T]; otherwise positions start at pos0 + rope_delta.
 static void upload_graph_inputs(const Qwen4ExpCache & cache, ggml_tensor * inp_emb, ggml_tensor * positions,
-                                ggml_tensor * mask, ggml_tensor * ple_in, ggml_tensor * kv_row,
-                                const std::vector<float> & emb, const std::vector<float> & ple,
+                                ggml_tensor * seq_positions, ggml_tensor * mask, ggml_tensor * ple_in,
+                                ggml_tensor * kv_row, const std::vector<float> & emb, const std::vector<float> & ple,
                                 int64_t pos0, int64_t T, int64_t mask_len, bool ring,
-                                const std::vector<Qwen4ExpAttnRow> & rows) {
-    std::vector<int32_t> pos((size_t) 4 * T, 0);
+                                const std::vector<Qwen4ExpAttnRow> & rows,
+                                const int32_t * rope_pos, int rope_delta) {
+    std::vector<int32_t> pos((size_t) 4 * T, 0), seq((size_t) T, 0);
     for (int64_t i = 0; i < T; ++i) {
-        const int32_t p = (int32_t) (pos0 + i);
-        pos[(size_t) (0 * T + i)] = p;
-        pos[(size_t) (1 * T + i)] = p;
-        pos[(size_t) (2 * T + i)] = p;
-        pos[(size_t) (3 * T + i)] = 0;
+        const int32_t s = (int32_t) (pos0 + i);
+        seq[(size_t) i] = s;
+        if (rope_pos) {
+            for (int section = 0; section < 4; ++section) {
+                pos[(size_t) (section * T + i)] = rope_pos[section * T + i];
+            }
+        } else {
+            const int32_t p = s + rope_delta;
+            pos[(size_t) (0 * T + i)] = p;
+            pos[(size_t) (1 * T + i)] = p;
+            pos[(size_t) (2 * T + i)] = p;
+            pos[(size_t) (3 * T + i)] = 0;
+        }
     }
     std::vector<ggml_fp16_t> m;
     if (mask) {
@@ -2905,8 +2948,9 @@ static void upload_graph_inputs(const Qwen4ExpCache & cache, ggml_tensor * inp_e
             ggml_backend_tensor_set(ple_in, ple.data(), 0, sizeof(float) * ple.size());
         }
     }
+    ggml_backend_tensor_set(seq_positions, seq.data(), 0, sizeof(int32_t) * seq.size());
     for (int64_t t = 0; t < (int64_t) rows.size(); ++t) {
-        const int32_t p = (int32_t) (pos0 + t);
+        const int32_t p = (int32_t) (pos0 + t + rope_delta);
         if (rows[t].mask) {
             std::vector<ggml_fp16_t> row_mask((size_t) rows[t].span);
             qwen4exp_causal_mask(cache, row_mask.data(), rows[t].span, p);
@@ -2927,7 +2971,7 @@ static Qwen4ExpForwardResult forward_impl(ggml_backend_t backend,
                                        std::vector<float> & out_logits, std::vector<float> * out_hidden,
                                        bool verify, bool mtp_prefill,
                                        const Qwen4ExpInputs * inputs, Qwen4ExpGraphMemory * measure,
-                                       Qwen4ExpRowOutputs * out_rows = nullptr) {
+                                       Qwen4ExpRowOutputs * out_rows = nullptr, int rope_delta = 0) {
     Qwen4ExpForwardResult res;
     if (n_tokens <= 0 || pos0 < 0 || (!tokens && !measure)) return res;
     const Qwen4ExpCudaScope profile(w.graph_fusions());
@@ -2980,7 +3024,9 @@ static Qwen4ExpForwardResult forward_impl(ggml_backend_t backend,
         inputs = &local_inputs;
     }
     if (!measure && (!inputs->ok || inputs->emb.size() != (size_t) w.n_embd * n_tokens ||
-        inputs->ple.size() != (has_ple ? (size_t) w.ple_head_dim * ple_heads * n_tokens : 0))) return res;
+        inputs->ple.size() != (has_ple ? (size_t) w.ple_head_dim * ple_heads * n_tokens : 0) ||
+        (!inputs->rope_pos.empty() && inputs->rope_pos.size() != (size_t) 4 * n_tokens))) return res;
+    const int32_t * rope_pos = !measure && inputs && !inputs->rope_pos.empty() ? inputs->rope_pos.data() : nullptr;
     if (verify && !measure) {
         auto prev = cache.ple_prev;
         for (int t = 0; t < n_tokens; ++t) {
@@ -3037,6 +3083,7 @@ static Qwen4ExpForwardResult forward_impl(ggml_backend_t backend,
     stable_in.pos0 = pos0;
     stable_in.T = T;
     stable_in.kv_len = kv_len;
+    stable_in.rope_delta = rope_delta;
     stable_in.max_ctx = cache.max_ctx;
     stable_in.emb = &emb;
     stable_in.ple = &ple_data;
@@ -3101,7 +3148,8 @@ static Qwen4ExpForwardResult forward_impl(ggml_backend_t backend,
     const int64_t graph_kv_len = use_stable_graph && !verify ? stable_kv_bucket : qwen4exp_attn_rows(cache, kv_len);
     const int64_t mask_len = graph_kv_len;
 
-    ggml_tensor * inp_emb = nullptr, * positions = nullptr, * mask = nullptr, * ple_in = nullptr, * kv_row = nullptr;
+    ggml_tensor * inp_emb = nullptr, * positions = nullptr, * seq_positions = nullptr;
+    ggml_tensor * mask = nullptr, * ple_in = nullptr, * kv_row = nullptr;
     ggml_tensor * emb_rows = nullptr;   // every row's embedding (the MTP pairs read it)
     ggml_tensor * res_hc = nullptr, * xn_next = nullptr;
     std::vector<Qwen4ExpStream> streams;
@@ -3117,6 +3165,8 @@ static Qwen4ExpForwardResult forward_impl(ggml_backend_t backend,
         emb_rows = inp_emb;
         positions = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 4 * T);
         ggml_set_input(positions);
+        seq_positions = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, T);
+        ggml_set_input(seq_positions);
         if (use_stable_graph || cache.kvflash) {
             kv_row = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, T);
             ggml_set_input(kv_row);
@@ -3164,8 +3214,8 @@ static Qwen4ExpForwardResult forward_impl(ggml_backend_t backend,
         res_hc = repeat_dim1(ctx,
             ggml_reshape_3d(ctx, inp_emb, w.n_embd, 1, T), w.n_hc);
 
-        const Qwen4ExpLayerInputs layer_in = { pos0, graph_kv_len, cache.indexer_blocks, qsa, positions, mask, ple_in,
-                                               kv_row };
+        const Qwen4ExpLayerInputs layer_in = { pos0, graph_kv_len, cache.indexer_blocks, qsa, positions, seq_positions,
+                                               mask, ple_in, kv_row };
         HcPending pend;
         for (int il = 0; il < w.n_layer; ++il) {
             ggml_tensor * inject = nullptr;
@@ -3263,6 +3313,7 @@ static Qwen4ExpForwardResult forward_impl(ggml_backend_t backend,
         stable_ws.gf = gf;
         stable_ws.inp_emb = inp_emb;
         stable_ws.positions = positions;
+        stable_ws.seq_positions = seq_positions;
         stable_ws.mask = mask;
         stable_ws.ple_in = ple_in;
         stable_ws.kv_row = kv_row;
@@ -3284,12 +3335,12 @@ static Qwen4ExpForwardResult forward_impl(ggml_backend_t backend,
 
     if (mtp_positions) upload_mtp_positions(mtp_positions, pos0, T);
     if (pipeline) {
-        upload_pipeline_inputs(streams, w, cache, emb, ple_data);
+        upload_pipeline_inputs(streams, w, cache, emb, ple_data, rope_pos, rope_delta);
     } else if (use_stable_graph) {
         upload_stable_inputs(stable_in, stable_ws);
     } else {
-        upload_graph_inputs(cache, inp_emb, positions, mask, ple_in, kv_row, emb, ple_data, pos0, T, mask_len, ring,
-                            rows);
+        upload_graph_inputs(cache, inp_emb, positions, seq_positions, mask, ple_in, kv_row, emb, ple_data, pos0, T,
+                            mask_len, ring, rows, rope_pos, rope_delta);
     }
     if (lb.pool_prompt) upload_pool_prompt(cache, pool_in);
 
@@ -3910,7 +3961,7 @@ bool qwen4exp_mtp_step(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4E
                        const std::function<bool(int32_t, const Qwen4ExpRow &, int32_t &)> & sample_row,
                        std::vector<float> & logits, Qwen4ExpMtpStep & step,
                        const std::function<void(std::vector<int32_t> &)> & on_drafts,
-                       const int32_t * lookup_drafts, int n_lookup, Qwen4ExpRows rows, int top_n) {
+                       const int32_t * lookup_drafts, int n_lookup, Qwen4ExpRows rows, int top_n, int rope_delta) {
     step = {};
     const bool lookup = pending != nullptr && lookup_drafts != nullptr && n_lookup > 0;
     const size_t hd = (size_t) w.n_embd * w.n_hc;
@@ -3956,7 +4007,7 @@ bool qwen4exp_mtp_step(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4E
     Qwen4ExpRowOutputs out;
     out.top_n = rows == Qwen4ExpRows::lazy ? top_n : 0;
     const Qwen4ExpForwardResult forward = qwen4exp_forward(backend, w, cache, in.data(), k + 1, pos, logits,
-        pending ? &hidden : nullptr, verify, false, nullptr, rows != Qwen4ExpRows::all ? &out : nullptr);
+        pending ? &hidden : nullptr, verify, false, nullptr, rows != Qwen4ExpRows::all ? &out : nullptr, rope_delta);
     if (!forward.ok) {
         step.error = "qwen4exp decode forward failed";
         return false;
@@ -4037,9 +4088,10 @@ bool qwen4exp_mtp_step(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4E
 Qwen4ExpForwardResult qwen4exp_forward(ggml_backend_t backend, const Qwen4ExpWeights & w,
         Qwen4ExpCache & cache, const int32_t * tokens, int n_tokens, int pos0,
         std::vector<float> & logits, std::vector<float> * out_hidden,
-        bool verify, bool mtp_prefill, const Qwen4ExpInputs * inputs, Qwen4ExpRowOutputs * out_rows) {
+        bool verify, bool mtp_prefill, const Qwen4ExpInputs * inputs, Qwen4ExpRowOutputs * out_rows,
+        int rope_delta) {
     return forward_impl(backend, w, cache, tokens, n_tokens, pos0, logits, out_hidden,
-                        verify, mtp_prefill, inputs, nullptr, out_rows);
+                        verify, mtp_prefill, inputs, nullptr, out_rows, rope_delta);
 }
 
 Qwen4ExpGraphMemory qwen4exp_graph_memory(ggml_backend_t backend, const Qwen4ExpWeights & w,

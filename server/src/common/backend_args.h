@@ -58,7 +58,7 @@ struct BackendArgs {
     // Optional: standalone per-layer embedding (engram) table GGUF (qwen4exp only)
     std::optional<std::string> ple_path;
 
-    // Optional: vision projector .gguf (deepseek4 only)
+    // Optional: vision projector .gguf (qwen35, qwen4exp, deepseek4 only)
     std::optional<std::string> mmproj_path;
     // Optional: GPU for the vision encoder when it should not share the
     // target's (deepseek4, one-GPU layout only).
