@@ -91,10 +91,9 @@ std::string check_feature_compatibility(
         if (deepseek_vision && target_backend != PlacementBackend::Hip) {
             return "--mmproj with DeepSeek4 requires a HIP backend";
         }
-        // qwen4exp's concurrent slot engine does not carry image payloads.
-        if (arch == "qwen4exp" && args.max_concurrency != 1) {
-            return "--mmproj with qwen4exp requires --max-concurrency 1";
-        }
+        // qwen4exp's concurrent engine routes image requests through their
+        // own cold AR slot path (no batched image payload), so any supported
+        // slot count is accepted here; --mmproj-device stays DeepSeek-only.
     }
     if (args.mmproj_device.has_value()) {
         if (!args.mmproj_path.has_value() || !deepseek_vision ||

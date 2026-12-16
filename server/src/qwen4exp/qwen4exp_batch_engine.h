@@ -9,6 +9,7 @@
 #include "qwen4exp_cache.h"
 #include "qwen4exp_graph.h"
 #include "qwen4exp_mtp.h"
+#include "qwen35/qwen35_image_request.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -18,6 +19,7 @@
 
 namespace luce::common {
 
+class Qwen4ExpBackend;
 struct Qwen4ExpRow;
 
 // N-way independent-slot engine. Each slot owns a full cache; the pool is
@@ -67,7 +69,8 @@ public:
                       int prefill_granule = 512, size_t prefix_allowance = 0,
                       int verify_width = 1, AdaptiveSpecWidth * mtp_width = nullptr,
                       SpecWidthCostMemory * mtp_costs = nullptr, ggml_backend_t snapshot_store = nullptr,
-                      PromptLookupPolicy * lookup_policy = nullptr);
+                      PromptLookupPolicy * lookup_policy = nullptr,
+                      Qwen4ExpBackend * owner = nullptr);
     ~Qwen4ExpBatchEngine() override;
 
     int slot_count() const override { return slots_.slot_count(); }
@@ -75,6 +78,12 @@ public:
     KvPoolTokens kv_pool_tokens() const override { return slots_.kv_pool_tokens(); }
     AdmitResult admit(uint64_t request_id, const std::vector<int32_t> & prompt,
                       const SamplerCfg & sampler) override;
+    bool supports_images() const override;
+    AdmitResult admit_images(uint64_t request_id,
+                             const std::vector<int32_t> & prompt,
+                             const SamplerCfg & sampler,
+                             const ImagePromptHandle & images) override;
+    bool kv_recomputable(int slot) const override;
     bool supports_prefix_store() const override { return prefix_allowance_ > 0; }
     bool prefix_store_in_backend_snapshots() const override { return checkpoints_ != own_checkpoints_.data(); }
     // Keep the checkpoints in the backend's snapshot slots and the ones captures replace beside them
@@ -95,7 +104,7 @@ public:
     // A step of the MTP slot alone emits its accepted drafts and the verified token, at most the slot cache's draft
     // cap plus one (a fixed --verify-width, or QWEN4EXP_MTP_MAX_VERIFY when adaptive), so the scheduler keeps
     // drafting while a thinking budget is still open and hands off to single tokens only near its close.
-    int max_decode_tokens() const override { return mtp_slot_ >= 0 ? caches_[(size_t) mtp_slot_]->mtp_draft + 1 : 1; }
+    int max_decode_tokens() const override;
     void set_decode_mode(DecodeMode mode) {
         decode_mode_ = mode;
         spec_arbiter_.set_mode(
@@ -111,8 +120,22 @@ public:
     void reinstate_device_state(int prefill_granule) { prefill_granule_ = std::max(prefill_granule, 1); }
 
 private:
+    // Image requests travel the cold single-sequence path: their prompt chunks
+    // write the image rows and M-RoPE positions, decode runs one token per step
+    // with the image rotary delta, and neither MTP nor prefix snapshots touch
+    // the slot.
+    struct SlotImages {
+        ImagePromptHandle payload;
+        Qwen35ImageRows rows;
+        int rope_delta = 0;
+        bool active() const { return static_cast<bool>(payload); }
+    };
+    bool slot_has_images(int slot) const;
+    bool any_slot_images_active() const;
+    int slot_rope_delta(int slot) const;
+    void clear_slot_images(int slot);
     AdmitResult admit_cold(uint64_t request_id, const std::vector<int32_t> & prompt,
-                           const SamplerCfg & sampler);
+                           const SamplerCfg & sampler, bool images = false);
     // `rows`: the deeper checkpoint a state-only `checkpoint` takes its rows from.
     bool restore_prefix(int slot, const std::vector<int32_t> & prompt, PrefixStoreRef checkpoint,
                         PrefixStoreRef rows = {});
@@ -199,6 +222,8 @@ private:
         std::future<Qwen4ExpInputs> inputs;
     };
     std::vector<InputGather> next_inputs_;   // per slot (prompt_inputs); joined first by the destructor
+    std::vector<SlotImages> slot_images_;    // per slot: image payload, encoded rows and rotary delta
+    Qwen4ExpBackend * owner_ = nullptr;      // backend owning the vision tower (null in standalone tests)
 };
 
 } // namespace luce::common

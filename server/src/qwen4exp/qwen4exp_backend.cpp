@@ -1085,7 +1085,8 @@ bool Qwen4ExpBackend::start_batch_engine() {
     for (Qwen4ExpCache & cache : seq_caches_) caches.push_back(&cache);
     batch_engine_ = std::make_unique<Qwen4ExpBatchEngine>(
         backend_, weights_, std::move(caches), cfg_.device.max_ctx, chunk_, snapshot_budget_,
-        cfg_.verify_width, &mtp_width_, &mtp_costs_, snap_backend_, prompt_lookup_on() ? &lookup_policy_ : nullptr);
+        cfg_.verify_width, &mtp_width_, &mtp_costs_, snap_backend_, prompt_lookup_on() ? &lookup_policy_ : nullptr,
+        this);
     // Its checkpoints are this backend's snapshots, which the disk session cache writes and reads.
     static_assert(Qwen4ExpBatchEngine::kPrefixCheckpoints == kMaxSlots, "one checkpoint per snapshot slot");
     batch_engine_->use_backend_snapshots(snapshots_.data(), displaced_.data());

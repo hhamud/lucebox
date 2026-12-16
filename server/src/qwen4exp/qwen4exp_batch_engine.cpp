@@ -1,5 +1,6 @@
 #include "qwen4exp_batch_engine.h"
 
+#include "qwen4exp_backend.h"
 #include "common/sampler.h"
 #include "qwen4exp_graph.h"
 
@@ -33,7 +34,8 @@ Qwen4ExpBatchEngine::Qwen4ExpBatchEngine(
         ggml_backend_t backend, const Qwen4ExpWeights & weights,
         std::vector<Qwen4ExpCache *> caches, int max_ctx, int prefill_granule,
         size_t prefix_allowance, int verify_width, AdaptiveSpecWidth * mtp_width,
-        SpecWidthCostMemory * mtp_costs, ggml_backend_t snapshot_store, PromptLookupPolicy * lookup_policy)
+        SpecWidthCostMemory * mtp_costs, ggml_backend_t snapshot_store, PromptLookupPolicy * lookup_policy,
+        Qwen4ExpBackend * owner)
     : backend_(backend), store_(snapshot_store ? snapshot_store : backend), weights_(weights),
       caches_(std::move(caches)),
       pool_(pool_blocks(max_ctx, caches_.size()),
@@ -54,7 +56,9 @@ Qwen4ExpBatchEngine::Qwen4ExpBatchEngine(
       mtp_width_(mtp_width ? mtp_width : &own_mtp_width_),
       mtp_costs_(mtp_costs ? mtp_costs : &own_mtp_costs_),
       lookup_policy_(verify_width == 0 ? lookup_policy : nullptr),
-      next_inputs_(caches_.size()) {}
+      next_inputs_(caches_.size()),
+      slot_images_(caches_.size()),
+      owner_(owner) {}
 
 Qwen4ExpBatchEngine::~Qwen4ExpBatchEngine() {
     next_inputs_.clear();   // waits for any lookahead gather still running
@@ -71,10 +75,45 @@ void Qwen4ExpBatchEngine::release_device_state() {
         if (gather.inputs.valid()) gather.inputs.wait();   // a lookahead gather may still read the PLE table
         gather = InputGather{};
     }
+    for (int slot = 0; slot < (int)slot_images_.size(); ++slot) clear_slot_images(slot);
     ggml_backend_synchronize(backend_);
     clear_qwen4exp_batched_decode_workspace(decode_workspace_);
     clear_qwen4exp_batched_decode_workspace(verify_workspace_);
     for (auto & ws : draft_workspace_) clear_qwen4exp_batched_decode_workspace(ws);
+}
+
+bool Qwen4ExpBatchEngine::slot_has_images(int slot) const {
+    return slot >= 0 && slot < (int)slot_images_.size() && slot_images_[(size_t)slot].active();
+}
+
+bool Qwen4ExpBatchEngine::any_slot_images_active() const {
+    for (const SlotImages & images : slot_images_) {
+        if (images.active()) return true;
+    }
+    return false;
+}
+
+int Qwen4ExpBatchEngine::slot_rope_delta(int slot) const {
+    return slot_has_images(slot) ? slot_images_[(size_t)slot].rope_delta : 0;
+}
+
+void Qwen4ExpBatchEngine::clear_slot_images(int slot) {
+    if (slot >= 0 && slot < (int)slot_images_.size()) slot_images_[(size_t)slot] = SlotImages{};
+}
+
+bool Qwen4ExpBatchEngine::supports_images() const {
+    return owner_ != nullptr && owner_->supports_images();
+}
+
+bool Qwen4ExpBatchEngine::kv_recomputable(int slot) const {
+    return !slot_has_images(slot);
+}
+
+int Qwen4ExpBatchEngine::max_decode_tokens() const {
+    // An image slot decodes one token at a time and disables MTP for the
+    // cohort; reporting one keeps the scheduler's budget tail conservative.
+    if (any_slot_images_active()) return 1;
+    return mtp_slot_ >= 0 ? caches_[(size_t) mtp_slot_]->mtp_draft + 1 : 1;
 }
 
 void Qwen4ExpBatchEngine::use_backend_snapshots(Qwen4ExpSnapshot * checkpoints, Qwen4ExpSnapshot * displaced) {
@@ -103,7 +142,7 @@ BatchEngine::AdmitResult Qwen4ExpBatchEngine::admit(
 
 BatchEngine::AdmitResult Qwen4ExpBatchEngine::admit_cold(
         uint64_t request_id, const std::vector<int32_t> & prompt,
-        const SamplerCfg & sampler) {
+        const SamplerCfg & sampler, bool images) {
     for (int32_t token : prompt) {
         if (token < 0 || token >= weights_.n_vocab) {
             AdmitResult invalid;
@@ -129,11 +168,12 @@ BatchEngine::AdmitResult Qwen4ExpBatchEngine::admit_cold(
         result.error = "qwen4exp full-context reservation unavailable";
         return result;
     }
+    clear_slot_images(result.slot);
     reset_qwen4exp_state(backend_, *caches_[(size_t)result.slot]);
     prefill_cuts_[(size_t)result.slot].clear();
-    if (mtp_capable(result.slot)) {
-        MtpState & m = mtp_[(size_t)result.slot];
-        m = MtpState{};
+    MtpState & m = mtp_[(size_t)result.slot];
+    m = MtpState{};
+    if (!images && mtp_capable(result.slot)) {
         m.live = true;
         m.context = (int)prompt.size();
         if (result.slot == mtp_slot_ && verify_width_ == 0) {   // as the single-slot loop starts a request
@@ -141,6 +181,41 @@ BatchEngine::AdmitResult Qwen4ExpBatchEngine::admit_cold(
             mtp_width_->carry_acceptance(QWEN4EXP_MTP_CARRIED_TRIALS);
         }
     }
+    return result;
+}
+
+BatchEngine::AdmitResult Qwen4ExpBatchEngine::admit_images(
+        uint64_t request_id, const std::vector<int32_t> & prompt,
+        const SamplerCfg & sampler, const ImagePromptHandle & images) {
+    AdmitResult refused;
+    refused.status = AdmitResult::Status::failed;
+    if (!supports_images()) {
+        refused.error = "this model was started without --mmproj";
+        return refused;
+    }
+    const auto * payload = dynamic_cast<const Qwen35ImagePrompt *>(images.get());
+    if (!payload || payload->owner != owner_ || !payload->matches(prompt)) {
+        refused.error = "image binding does not match this prompt";
+        return refused;
+    }
+    // Claim the slot before encoding: a busy pool defers the request and
+    // retries it, and encoding first would rerun the tower on every retry.
+    // The slot stays on the cold image path: no MTP draft state is armed and
+    // no prefix plan/snapshot is ever attached.
+    AdmitResult result = admit_cold(request_id, prompt, sampler, /*images=*/true);
+    if (result.status != AdmitResult::Status::admitted) return result;
+    Qwen35ImageRows rows;
+    std::string error = "image encoding failed";
+    if (!owner_->encode_images(*payload, rows, error)) {
+        retire(result.slot);
+        refused.error = error.empty() ? "image encoding failed" : error;
+        return refused;
+    }
+    SlotImages & state = slot_images_[(size_t)result.slot];
+    state.payload = images;
+    state.rows = std::move(rows);
+    state.rows.prompt = payload;
+    state.rope_delta = payload->positions.next - (int)prompt.size();
     return result;
 }
 
@@ -601,6 +676,10 @@ PrefixStoreEvent Qwen4ExpBatchEngine::capture_prefix(int slot, PrefixCaptureTick
     PrefixStoreEvent event;
     event.ticket = ticket;
     event.status = PrefixStoreEvent::Status::failed;
+    if (slot_has_images(slot)) {
+        event.error = "qwen4exp image requests keep no prefix snapshot";
+        return event;
+    }
     const int index = checkpoint_index(ticket.checkpoint);
     if (!ticket.valid() || index < 0 || !slots_.is_prefilling(slot) ||
         slots_.slot(slot).cur_pos != ticket.checkpoint.tokens ||
@@ -671,6 +750,12 @@ Qwen4ExpInputs Qwen4ExpBatchEngine::prompt_inputs(int slot, const Qwen4ExpForwar
         }
     }
     if (!inputs.ok) inputs = qwen4exp_prepare_inputs(weights_, segment.tokens, segment.n_tokens, ple_prev);
+    if (inputs.ok && slot_has_images(slot)) {
+        const SlotImages & image = slot_images_[(size_t)slot];
+        image.rows.overwrite(inputs.emb.data(), segment.pos0, segment.n_tokens, weights_.n_embd);
+        inputs.rope_pos.resize((size_t) 4 * segment.n_tokens);
+        image.rows.prompt->positions.fill(inputs.rope_pos.data(), segment.pos0, segment.n_tokens);
+    }
     next = InputGather{};   // a missed lookahead goes only now, so the inline gather above did not wait for it
     // The slot's next chunk as the next step plans it when nothing else changes (this chunk is appended already): a
     // whole granule, cut at the slot's restore points and capture boundary (prefill_segment). The step limits grant
@@ -839,7 +924,11 @@ BatchEngine::StepResult Qwen4ExpBatchEngine::step(const StepPlan & plan) {
 
     std::vector<std::vector<float>> logits;
     std::vector<int32_t> greedy;   // the batched decode's picks, when its greedy rows stayed on the device
-    if (!plan.decode.empty()) {
+    std::vector<int32_t> decode_greedy(plan.decode.size(), -1);
+    bool decode_has_images = false;
+    for (const StepInput & input : plan.decode)
+        decode_has_images = decode_has_images || slot_has_images(input.slot);
+    if (!plan.decode.empty() && !decode_has_images) {
         std::vector<int32_t> tokens;
         std::vector<int32_t> positions;
         std::vector<Qwen4ExpCache *> caches;
@@ -864,6 +953,7 @@ BatchEngine::StepResult Qwen4ExpBatchEngine::step(const StepPlan & plan) {
             drafting ? &hidden : nullptr, &greedy, sampled.data());
         if (!forward.ok || logits.size() != tokens.size() || (!greedy.empty() && greedy.size() != tokens.size()))
             return fail("qwen4exp batched decode forward failed");
+        if (!greedy.empty()) decode_greedy = greedy;
         const size_t hd = (size_t)weights_.n_embd * weights_.n_hc;
         for (size_t i = 0; drafting && i < plan.decode.size(); ++i) {
             const int id = plan.decode[i].slot;
@@ -881,6 +971,84 @@ BatchEngine::StepResult Qwen4ExpBatchEngine::step(const StepPlan & plan) {
                     return fail("qwen4exp MTP catch-up failed");
             }
         }
+    } else if (decode_has_images) {
+        // Cold image slots decode one token at a time through the solo graph
+        // with their M-RoPE delta, while text-only slots in the step still
+        // batch together. Image slots carry no MTP state (see admit_images).
+        std::vector<size_t> image_idx, text_idx;
+        image_idx.reserve(plan.decode.size());
+        text_idx.reserve(plan.decode.size());
+        for (size_t i = 0; i < plan.decode.size(); ++i)
+            (slot_has_images(plan.decode[i].slot) ? image_idx : text_idx).push_back(i);
+        logits.resize(plan.decode.size());
+        for (size_t idx : image_idx) {
+            const StepInput & input = plan.decode[idx];
+            const int id = input.slot;
+            std::vector<float> & row = logits[decode_rows[idx]];
+            const auto forward = qwen4exp_forward(
+                backend_, weights_, *caches_[(size_t)id], &input.token, 1,
+                decode_positions[idx], row, nullptr, false, false, nullptr, nullptr,
+                slot_rope_delta(id));
+            if (!forward.ok || row.size() != (size_t)weights_.n_vocab)
+                return fail("qwen4exp image decode forward failed");
+        }
+        if (!text_idx.empty()) {
+            std::vector<int32_t> tokens;
+            std::vector<int32_t> positions;
+            std::vector<Qwen4ExpCache *> caches;
+            tokens.reserve(text_idx.size());
+            positions.reserve(text_idx.size());
+            caches.reserve(text_idx.size());
+            bool drafting = false;
+            std::vector<uint8_t> sampled(text_idx.size());
+            for (size_t t = 0; t < text_idx.size(); ++t) {
+                const size_t idx = text_idx[t];
+                const int id = plan.decode[idx].slot;
+                tokens.push_back(plan.decode[idx].token);
+                positions.push_back(decode_positions[idx]);
+                caches.push_back(caches_[(size_t)id]);
+                drafting = drafting || mtp_[(size_t)id].live;
+                sampled[t] = slots_.slot(id).sampler.needs_logit_processing() ? 1 : 0;
+            }
+            std::vector<std::vector<float>> text_logits;
+            std::vector<int32_t> text_greedy;
+            std::vector<float> hidden;
+            const auto forward = qwen4exp_forward_batched(
+                backend_, weights_, caches.data(), tokens.data(), positions.data(),
+                (int)tokens.size(), decode_workspace_, text_logits, -1,
+                drafting ? &hidden : nullptr, &text_greedy, sampled.data());
+            if (!forward.ok || text_logits.size() != tokens.size() ||
+                (!text_greedy.empty() && text_greedy.size() != tokens.size()))
+                return fail("qwen4exp batched decode forward failed");
+            const size_t hd = (size_t)weights_.n_embd * weights_.n_hc;
+            for (size_t t = 0; t < text_idx.size(); ++t) {
+                const size_t idx = text_idx[t];
+                logits[decode_rows[idx]] = std::move(text_logits[t]);
+                if (!text_greedy.empty()) decode_greedy[idx] = text_greedy[t];
+            }
+            if (drafting) {
+                if (hidden.size() != hd * text_idx.size()) {
+                    for (size_t idx : text_idx) {
+                        const int id = plan.decode[idx].slot;
+                        if (mtp_[(size_t)id].live) mtp_[(size_t)id].live = false;
+                    }
+                } else {
+                    for (size_t t = 0; t < text_idx.size(); ++t) {
+                        const int id = plan.decode[text_idx[t]].slot;
+                        MtpState & m = mtp_[(size_t)id];
+                        if (!m.live) continue;
+                        Qwen4ExpMtpPending & pending = m.pending;
+                        pending.tok.push_back(tokens[t]);
+                        pending.h.insert(pending.h.end(),
+                                         hidden.begin() + (std::ptrdiff_t)(t * hd),
+                                         hidden.begin() + (std::ptrdiff_t)((t + 1) * hd));
+                        if (pending.tok.size() >= kMtpPendingPairs &&
+                            !qwen4exp_mtp_catch_up(backend_, weights_, *caches_[(size_t)id], pending, 0))
+                            return fail("qwen4exp MTP catch-up failed");
+                    }
+                }
+            }
+        }
     }
     logits.resize(forward_segments.size());
     for (size_t i = plan.decode.size(); i < forward_segments.size(); ++i) {
@@ -894,7 +1062,7 @@ BatchEngine::StepResult Qwen4ExpBatchEngine::step(const StepPlan & plan) {
             return fail("qwen4exp solo prefill forward failed");
     }
     for (size_t i = 0; i < logits.size(); ++i) {
-        const bool picked = i < plan.decode.size() && !greedy.empty() &&
+        const bool picked = i < plan.decode.size() && decode_greedy[i] >= 0 &&
                             !slots_.slot(plan.decode[i].slot).sampler.needs_logit_processing();
         if (!picked && logits[i].size() != (size_t) weights_.n_vocab)
             return fail("qwen4exp forward returned malformed logits");
@@ -913,10 +1081,12 @@ BatchEngine::StepResult Qwen4ExpBatchEngine::step(const StepPlan & plan) {
         DecodeOutput output;
         output.slot = slot_id;
         const std::vector<float> & row = logits[decode_rows[i]];
+        const bool picked = decode_greedy[i] >= 0 &&
+                            !slot.sampler.needs_logit_processing();
         output.token = slot.sampler.needs_logit_processing()
             ? sample_logits(row.data(), weights_.n_vocab, slot.sampler,
                             slot.sample_history, slot.rng)
-            : !greedy.empty() ? greedy[i]
+            : picked ? decode_greedy[i]
             : (int32_t)(std::max_element(row.begin(), row.end()) - row.begin());
         result.decode.push_back(std::move(output));
     }
@@ -994,6 +1164,7 @@ void Qwen4ExpBatchEngine::retire(int slot) {
     }
     if (last) batched_ = {};
     if (slots_.is_active(slot)) slots_.retire(slot);
+    clear_slot_images(slot);
     prefill_cuts_[(size_t)slot].clear();
     reset_qwen4exp_state(backend_, *caches_[(size_t)slot]);
 }

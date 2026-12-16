@@ -858,9 +858,28 @@ void test_feature_gate_vision_projector_by_architecture() {
     CHECK(gate_result(args, "qwen35", PlacementBackend::Hip).empty());
     CHECK(gate_result(args, "qwen4exp", PlacementBackend::Hip).empty());
     CHECK(gate_result(args, "qwen4exp", PlacementBackend::Cuda).empty());
-    // qwen4exp's concurrent full-cache engine has no image payload path yet.
-    args.max_concurrency = 2;
-    CHECK(!gate_result(args, "qwen4exp", PlacementBackend::Hip).empty());
+    // qwen4exp's concurrent engine routes image requests through a cold AR
+    // slot path, so any supported slot count is admitted on one target.
+    for (const auto backend : {PlacementBackend::Cuda, PlacementBackend::Hip}) {
+        BackendArgs concurrent = gate_args_hip_deepseek4();
+        concurrent.device.backend = backend;
+        concurrent.mmproj_path = "/nonexistent/vision.gguf";
+        for (int slots : {1, 2, LUCE_MAX_CONCURRENCY}) {
+            concurrent.max_concurrency = slots;
+            CHECK(gate_result(concurrent, "qwen4exp", backend).empty());
+        }
+        concurrent.max_concurrency = 2;
+        BackendArgs layer_split = concurrent;
+        layer_split.device.layer_split_gpus = {0, 1};
+        layer_split.device.layer_split_backends = {backend, backend};
+        CHECK(!gate_result(layer_split, "qwen4exp", backend).empty());
+        BackendArgs tensor = layer_split;
+        tensor.device.split_mode = TargetSplitMode::Tensor;
+        CHECK(!gate_result(tensor, "qwen4exp", backend).empty());
+        BackendArgs remote = concurrent;
+        remote.remote_target_shard.ipc_bin = "/usr/bin/target-shard";
+        CHECK(!gate_result(remote, "qwen4exp", backend).empty());
+    }
     args.max_concurrency = 1;
     CHECK(!gate_result(args, "laguna", PlacementBackend::Hip).empty());
     // Batched DeepSeek serving takes images through the paged engine only.
@@ -879,7 +898,7 @@ void test_feature_gate_vision_projector_by_architecture() {
     CHECK(!gate_result(args, "deepseek41", PlacementBackend::Hip).empty());
     // Only DeepSeek4 has a separate vision-encoder GPU; qwen4exp keeps it on the target.
     args.paged_attention = false;
-    args.max_concurrency = 1;
+    args.max_concurrency = 2;
     encoder.gpu = 1;
     args.mmproj_device = encoder;
     CHECK(!gate_result(args, "qwen4exp", PlacementBackend::Hip).empty());

@@ -31,8 +31,8 @@ model cards (`share/model_cards/qwen3.8-flash-next.json`, and
   Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf --max-ctx 65536
 ```
 
-Add image input with the Qwen3-VL projector (single-sequence serving; the
-projector's `general.architecture` is `mmproj`, accepted alongside `clip`):
+Add image input with the Qwen3-VL projector (the projector's
+`general.architecture` is `mmproj`, accepted alongside `clip`):
 
 ```bash
 ./server/build-hip/luce_server \
@@ -44,8 +44,9 @@ OpenAI `/v1/chat/completions` requests with `image_url` content parts then
 carry the images through `Qwen3.5/3.8` chat rendering: the server inserts the
 `<|vision_start|><|image_pad|><|vision_end|>` marker and expands each pad to
 the projector's 2x2-merged token grid. Image requests run autoregressively
-(MTP speculation and prefix snapshots are skipped) and require
-`--max-concurrency 1`.
+(MTP speculation and prefix snapshots are skipped) on a cold solo slot path;
+this works with `--max-concurrency 1` and with `--max-concurrency 2..4`, where
+text-only requests keep using the concurrent batch engine.
 
 No environment variables are needed: on gfx1151 the backend sets up its
 measured kernel profile through scoped code settings during loading and forward
@@ -189,7 +190,7 @@ per slot.
 | Attention block ratios other than 4, contexts of 2^24 tokens or more | refused at load |
 | gfx1151 kernels: MMB bf16 and Q8_0 -> F16 WMMA GEMMs, fused HC / GDN / PLE, M-RoPE into the flash-attention layout | done |
 | Chat template, reasoning effort, thinking budget, `preserve_thinking`, `sampling_no_thinking` | done |
-| Vision input (`--mmproj`, Qwen3-VL `qwen3vl_merger` projector) | done for single-sequence serving: `image_url` parts in chat completions, image rows over the pad embeddings and image M-RoPE positions; concurrent slots and MTP speculation are not used for image requests |
+| Vision input (`--mmproj`, Qwen3-VL `qwen3vl_merger` projector) | done: `image_url` parts in chat completions, image rows over the pad embeddings and image M-RoPE positions; image requests run autoregressively with MTP speculation disabled and prefix snapshots skipped on their own cold slot path, while text-only requests keep concurrent batching |
 | Concurrent serving (`--max-concurrency 2..4`) | supported on one GPU and in split mode, exact independent slots with full per-slot caches; MTP drafts for a request running alone; the prefix cache serves every slot; more than 4 is refused |
 | MTP speculative decoding | sidecar discovered automatically; adaptive k=1..7 by default (code 16K / 64K 32.4 / 28.2 tok/s, counting 43.5), output identical to MTP off; `--verify-width 1` disables, `2..8` selects fixed k=1..7; with adaptive MTP a round verifies prompt-lookup drafts instead when they are expected to commit more tokens per ms (code edits on R9700 + Strix Halo 66.1 -> 74.3 tok/s; `LUCE_QWEN4EXP_LOOKUP=0` turns it off) |
 | Prefix cache | done: snapshots at chat cut points, restored on hits; a 64K agent turn's first token in ~3.5 s instead of ~65 s (131K context). Prefill keeps a 4096-row chunk first (8192 in split mode) and widens it toward 8192 rows while one full-context snapshot still fits (Strix Halo at 131K context: 5,376 rows, 32K prompt 1,166 -> 1,240 tok/s). Snapshots share the Strix's memory with the caches (`--max-ctx auto` leaves one full-context snapshot per slot) and live in system memory beside a discrete GPU. A turn a newer snapshot of its conversation supersedes stays as a state-only backup (recurrent, conv and MTP carry state: about 113 MiB at any length, against 2.2 GiB for a whole 64K-token snapshot) that restores with the newer snapshot's rows, in single and concurrent serving; with a KVFlash pool snapshots stay whole |

@@ -135,6 +135,7 @@ public:
 
 private:
     friend struct Qwen4ExpPrefixTest;
+    friend class Qwen4ExpBatchEngine;
     // Test-only proposal replacement and retained-logit check; empty in serving.
     std::function<void(bool, std::vector<int32_t> &, const std::vector<float> &)> decode_check_;
     GenerateResult run(const GenerateRequest & req, const DaemonIO & io, int restored, int restore_slot = -1);
