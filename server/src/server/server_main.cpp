@@ -147,7 +147,7 @@ static void print_usage(const char * prog) {
         "                       Qwen4Exp auto-discovers <model repo>/MTP/mtp-*.gguf.\n"
         "  --no-draft           Disable draft model and speculative decoding (target only)\n"
         "  --ple <path>         Standalone per-layer n-gram (engram) table GGUF (qwen4exp)\n"
-        "  --mmproj <path>      Vision projector GGUF: enables image input (Qwen3.5/3.8, DS4V)\n"
+        "  --mmproj <path>      Vision projector GGUF: enables image input (Qwen3.5/3.8, Qwen4Exp, DS4V)\n"
         "  --mmproj-device hip:N  Run the DS4V image encoder on another GPU (one-GPU layout)\n"
         "  --text-encoder <path> Qwen3.5-9B GGUF for a moss-image (text-to-image) model,\n"
         "                       served with the images API; --host, --port and\n"
@@ -264,6 +264,11 @@ static void print_usage(const char * prog) {
         "  --thinking-loop-repeats <N>  Continuous batching: close thinking once one\n"
         "                               64-token span of it has appeared N >= 2 times\n"
         "                               (default: 0, off; 6 closes greedy spirals)\n"
+        "  --thermal-hint-file <path>  Write the engine's thermal hint (seconds of\n"
+        "                       full-power work ahead, phase, queue) to <path> every\n"
+        "                       --thermal-hint-interval-ms for the box fan controller.\n"
+        "                       The same hint is always served at GET /v1/lucebox/thermal.\n"
+        "  --thermal-hint-interval-ms <N>  Hint write period (default: 1000; 100-10000)\n"
         "  --kv-pool-tokens <N> Total paged K/V pool shared by all\n"
         "                       --max-concurrency slots, in tokens\n"
         "                       By default, Qwen sizes the pool from available device\n"
@@ -919,6 +924,29 @@ static int parse_model_options(int argc, char ** argv, ModelOptions & model,
                 std::fprintf(stderr,
                     "[server] --thinking-loop-repeats must be 0 or at "
                     "least 2\n");
+                return 2;
+            }
+        } else if (std::strcmp(argv[i], "--thermal-hint-file") == 0 && i + 1 < argc) {
+            sconfig.thermal_hint_file = argv[++i];
+            if (sconfig.thermal_hint_file.empty()) {
+                std::fprintf(stderr, "[server] --thermal-hint-file needs a path\n");
+                return 2;
+            }
+        } else if (std::strcmp(argv[i], "--thermal-hint-interval-ms") == 0 &&
+                   i + 1 < argc) {
+            const char * value = argv[++i];
+            const char * end = value + std::strlen(value);
+            const auto parsed = std::from_chars(
+                value, end, sconfig.thermal_hint_interval_ms);
+            if (parsed.ec != std::errc{} || parsed.ptr != end) {
+                std::fprintf(stderr,
+                    "[server] --thermal-hint-interval-ms must be an integer\n");
+                return 2;
+            }
+            if (sconfig.thermal_hint_interval_ms < 100 ||
+                sconfig.thermal_hint_interval_ms > 10000) {
+                std::fprintf(stderr,
+                    "[server] --thermal-hint-interval-ms must be in [100,10000]\n");
                 return 2;
             }
         } else if (std::strcmp(argv[i], "--kv-pool-tokens") == 0 && i + 1 < argc) {

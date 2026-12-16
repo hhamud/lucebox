@@ -1444,6 +1444,10 @@ json build_props_body(const ServerConfig & config,
                 {"shared_prefix_wait_min_tokens", config.shared_prefix_wait_min_tokens},
                 {"decode_kv_offload_bytes", config.decode_kv_offload_bytes},
             }},
+            {"thermal_hint", {
+                {"file", config.thermal_hint_file},
+                {"interval_ms", config.thermal_hint_interval_ms},
+            }},
             // Device placement strings (e.g. "auto:0", "cuda:0"). Empty
             // string when no draft model is loaded.
             {"target_device",   config.target_device},
@@ -2225,6 +2229,7 @@ void HttpServer::shutdown() {
     }
     engine_.stop_serving();
     cancel_queued_residency_ops();
+    if (thermal_hint_thread_.joinable()) thermal_hint_thread_.join();
 
     // Close SSE client connections.
     {
@@ -2408,6 +2413,9 @@ int HttpServer::run(const std::vector<HttpServer *> & models) {
 
     if (models_.empty()) {
         if (!start_worker()) return 1;
+        if (!config_.thermal_hint_file.empty()) {
+            thermal_hint_thread_ = std::thread([this]() { thermal_hint_writer_loop(); });
+        }
     } else {
         for (size_t i = 0; i < models_.size(); ++i) {
             if (!models_[i].server->start_worker()) {
@@ -2545,6 +2553,13 @@ void HttpServer::handle_client(SocketHandle fd) {
     // reinstating them (residency.cpp, docs/specs/model-swap.md).
     if (hr.path == "/v1/residency" && (hr.method == "GET" || hr.method == "POST")) {
         handle_residency_request(fd, hr.method, hr.body);
+        socket_close(fd);
+        return;
+    }
+
+    // Thermal hint for the box fan controller (see ServerStatus::thermal_hint).
+    if (hr.method == "GET" && hr.path == "/v1/lucebox/thermal") {
+        send_response(fd, 200, "application/json", thermal_hint_json().dump() + "\n");
         socket_close(fd);
         return;
     }
@@ -7193,6 +7208,8 @@ KvLease HttpServer::prepare_generation_cache(
     status_.set_flags(
         cache.using_restore, prepared.compressed,
         !config_.draft_path.empty());
+    status_.set_prefill_tokens((int)effective_prompt.size() -
+                               (cache.using_restore ? cache.prefix_len : 0));
     broadcast_status();
     return cache;
 }
@@ -8006,6 +8023,7 @@ void HttpServer::process_job(ServerJob * job) {
         info.top_p = req.sampler.top_p;
         info.top_k = req.sampler.top_k;
         info.thinking_enabled = req.thinking_enabled;
+        info.has_tools = req.tools.is_array() && !req.tools.empty();
         status_.set_running(prompt_excerpt, (int)req.prompt_tokens.size(), req.stream, info);
     }
     // Store messages JSON for request inspection (truncate to avoid huge payloads).
@@ -8217,6 +8235,9 @@ void HttpServer::process_job(ServerJob * job) {
         const std::string finish = client_disconnected
             ? "client_disconnect"
             : (result.ok() ? emitter.finish_reason() : "error");
+        status_.note_request_end(req.tools.is_array() && !req.tools.empty(),
+                                 finish == "tool_calls" || !emitter.tool_calls().empty(),
+                                 client_disconnected);
 
         std::fprintf(stderr,
             "[server] chat DONE %s ok=%s in=%zu effective_in=%zu out=%d "
@@ -8311,6 +8332,9 @@ void HttpServer::process_job(ServerJob * job) {
     perf.pflash = pflash_compressed;
     perf.spec_decode = result.spec_decode_ran;
     perf.timestamp = std::chrono::steady_clock::now();
+    perf.thinking_enabled = req.thinking_enabled;
+    perf.max_output = req.max_output;
+    perf.has_tools = req.tools.is_array() && !req.tools.empty();
     status_.record_perf(perf);
     status_.update_completion_tokens(completion_tokens);
     broadcast_status();
@@ -8394,6 +8418,46 @@ void HttpServer::release_serial_slot(ServerJob * job) {
 }
 
 // ─── Job queue ──────────────────────────────────────────────────────────
+
+json HttpServer::thermal_hint_json() {
+    int queued = 0, queued_prompt_tokens = 0;
+    double queued_completion_tokens = 0.0;
+    {
+        std::lock_guard<std::mutex> lk(queue_mu_);
+        for (ServerJob * j = queue_head_; j; j = j->next) {
+            ++queued;
+            queued_prompt_tokens += (int)j->req.prompt_tokens.size();
+            queued_completion_tokens += status_.expected_completion_len(
+                j->req.thinking_enabled, j->req.max_output);
+        }
+    }
+    return ServerStatus::thermal_hint_to_json(
+        status_.thermal_hint(queued, queued_prompt_tokens, queued_completion_tokens));
+}
+
+void HttpServer::thermal_hint_writer_loop() {
+    // Write-then-rename so a reader never sees a partial file; a failed write
+    // is logged once and retried on the next tick.
+    const std::string tmp = config_.thermal_hint_file + ".tmp";
+    bool warned = false;
+    while (!stopping_.load()) {
+        const std::string body = thermal_hint_json().dump() + "\n";
+        bool ok = false;
+        {
+            std::ofstream ofs(tmp, std::ios::trunc);
+            ok = ofs && (ofs << body) && ofs.flush();
+        }
+        ok = ok && std::rename(tmp.c_str(), config_.thermal_hint_file.c_str()) == 0;
+        if (!ok && !warned) {
+            std::fprintf(stderr, "[server] thermal hint: cannot write %s\n",
+                         config_.thermal_hint_file.c_str());
+            warned = true;
+        }
+        for (int waited = 0; waited < config_.thermal_hint_interval_ms && !stopping_.load(); waited += 50) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+    }
+}
 
 void HttpServer::enqueue(ServerJob * job) {
     job->arrived_at = std::chrono::steady_clock::now();
