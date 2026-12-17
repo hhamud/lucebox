@@ -10,7 +10,8 @@ namespace luce::common {
 
 // Most images one request may carry, for every vision backend and the HTTP
 // transport. Each image still has its own token and byte bounds.
-inline constexpr size_t MAX_REQUEST_IMAGES = 16;
+// Local hard patch (issue #1208): unlimited; per-image byte bounds still apply.
+inline constexpr size_t MAX_REQUEST_IMAGES = SIZE_MAX;
 
 // Outcome of binding a request's images to its prompt. `busy` means the
 // request is valid but the backend already holds as many image requests as it
