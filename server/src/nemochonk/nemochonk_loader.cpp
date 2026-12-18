@@ -3,6 +3,7 @@
 
 #include "common/gguf_mmap.h"
 #include "common/parallel_upload.h"
+#include "nemochonk_graph.h"
 
 #include <algorithm>
 #include <chrono>
@@ -58,6 +59,18 @@ bool get_bool_or(const gguf_context * g, const std::string & key, bool def) {
     if (id < 0) return def;
     if (gguf_get_kv_type(g, id) != GGUF_TYPE_BOOL) return def;
     return gguf_get_val_bool(g, id);
+}
+
+// Id of the vocabulary entry spelled exactly `text`, or -1.
+int32_t find_token_id(const gguf_context * g, const char * text) {
+    const int64_t key = gguf_find_key(g, "tokenizer.ggml.tokens");
+    if (key < 0 || gguf_get_kv_type(g, key) != GGUF_TYPE_ARRAY ||
+        gguf_get_arr_type(g, key) != GGUF_TYPE_STRING) return -1;
+    for (size_t i = gguf_get_arr_n(g, key); i-- > 0;) {
+        const char * tok = gguf_get_arr_str(g, key, i);
+        if (tok && std::strcmp(tok, text) == 0) return (int32_t) i;
+    }
+    return -1;
 }
 
 std::vector<int> get_i32_array(const gguf_context * g, const std::string & key) {
@@ -332,6 +345,9 @@ bool load_nemochonk_model(const std::string & path,
     out.rope_theta = get_f32_or(gctx, P + "rope.freq_base", 10000.0f);
     out.eos_id = eos_raw == 0xFFFFFFFFu ? -1 : (int32_t) eos_raw;
     out.eos_chat_id = eot_raw == 0xFFFFFFFFu ? -1 : (int32_t) eot_raw;
+    out.img_id = find_token_id(gctx, "[IMG]");
+    out.img_break_id = find_token_id(gctx, "[IMG_BREAK]");
+    out.img_end_id = find_token_id(gctx, "[IMG_END]");
 
     // Resolve a tensor by name across every shard's descriptor context.
     auto tensor = [&](const char * name) -> ggml_tensor * {
@@ -551,8 +567,16 @@ bool load_nemochonk_model(const std::string & path,
     //                                    expert stacks on the target (0 = none)
     //   NEMOCHONK_TARGET_RESERVE_MB=N    target memory kept free for caches +
     //                                    graph workspace when auto-sizing
-    //                                    (default 2048 MB)
+    //                                    (default max(2048 MB, prefill scratch))
+    // Graph workspace at long context: adaptive prefill chunking bounds the
+    // per-chunk mask/indexer buffers by the prefill memory budget; keep that
+    // plus 512 MB of fixed headroom (attention/moe activations, top-k pool,
+    // cross-device copies) free on the target so a small reserve cannot let
+    // the auto-placer pack MoE layers until the first long prefill OOMs.
     size_t reserve_bytes = (size_t) 2048 << 20;
+    const size_t graph_scratch_est =
+        nemochonk_prefill_mem_budget_bytes() + ((size_t) 512 << 20);
+    if (graph_scratch_est > reserve_bytes) reserve_bytes = graph_scratch_est;
     if (const char * r = std::getenv("NEMOCHONK_TARGET_RESERVE_MB")) {
         const long long v = std::atoll(r);
         if (v >= 0) reserve_bytes = (size_t) v << 20;

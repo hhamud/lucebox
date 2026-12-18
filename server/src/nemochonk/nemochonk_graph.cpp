@@ -16,6 +16,42 @@
 
 namespace luce::common {
 
+size_t nemochonk_prefill_mem_budget_bytes() {
+    static const size_t budget = []() -> size_t {
+        const char * v = std::getenv("NEMOCHONK_PREFILL_MEM_MB");
+        if (v && v[0]) {
+            const long long mb = std::atoll(v);
+            if (mb > 0) return (size_t) mb << 20;
+            if (mb == 0) return 0;
+        }
+        return (size_t) 768 << 20;
+    }();
+    return budget;
+}
+
+int nemochonk_prefill_chunk_for_pos(int pos0, int want, int max_ctx, int max_ctx_pad) {
+    if (want <= 0) return 1;
+    const size_t budget = nemochonk_prefill_mem_budget_bytes();
+    if (budget == 0) return want;
+    // Peak transient bytes per (KV position * token) in the sparse path:
+    //   F32 base mask 4 + F32 indexer scores 4 + F32 masked mask 4 +
+    //   F16 attention mask 2 + tiled top-k workspace ~3 = ~11-12; use 16 for
+    //   headroom (attention/moe activations, alignment, pool slack).
+    constexpr size_t bytes_per_kv_token = 16;
+    const int ctx = max_ctx > 0 ? max_ctx : 8192;
+    int64_t max_pad = max_ctx_pad > 0 ? (int64_t) max_ctx_pad
+                                       : (int64_t) (((ctx + 255) / 256) * 256);
+    if (max_pad <= 0) max_pad = 256;
+    int64_t kv_bound = (int64_t) pos0 + std::max(1, want);
+    if (kv_bound > max_pad) kv_bound = max_pad;
+    kv_bound = ((kv_bound + 255) / 256) * 256;
+    if (kv_bound < 256) kv_bound = 256;
+    const int64_t max_tokens =
+        (int64_t) (budget / (bytes_per_kv_token * (size_t) kv_bound));
+    if (max_tokens <= 0) return 1;
+    return (int) std::min<int64_t>((int64_t) want, max_tokens);
+}
+
 namespace {
 
 bool nemochonk_profile_enabled() {
@@ -47,9 +83,32 @@ struct Builder {
         return ggml_mul_mat(c, weight, x);
     }
 
+    // tiny-K F32 matmul for the hyper-connection streams: [M, 3] x [3, n_embd*T]
+    // (or [M, 1] x [1, n_embd*T] for the write outer product). On the R9700
+    // (gfx1201) rocBLAS miscomputes these skinny F32 GEMMs once the column
+    // count passes 524288 (prompt chunks above 170 tokens), so split the
+    // columns into token-aligned blocks of at most 128 tokens. GPUs without
+    // that bug pay nothing for chunks that already fit.
+    ggml_tensor * hc_mul_mat(ggml_tensor * weight, ggml_tensor * x) const {
+        const int64_t n = x->ne[1];
+        const int64_t chunk_cols = (int64_t) 128 * w.n_embd;
+        if (n <= chunk_cols) {
+            return ggml_mul_mat(c, weight, x);
+        }
+        ggml_tensor * out = nullptr;
+        for (int64_t off = 0; off < n; off += chunk_cols) {
+            const int64_t cols = std::min(chunk_cols, n - off);
+            ggml_tensor * view = ggml_view_2d(c, x, x->ne[0], cols, x->nb[1],
+                                              (size_t) off * x->nb[1]);
+            ggml_tensor * part = ggml_mul_mat(c, weight, view);
+            out = out ? ggml_concat(c, out, part, 1) : part;
+        }
+        return out;
+    }
+
     ggml_tensor * read_streams(ggml_tensor * streams, ggml_tensor * weight, ggml_tensor * norm) const {
         // weight [3,1] x streams [3, n_embd*T] -> [1, n_embd*T]
-        ggml_tensor * sum = ggml_mul_mat(c, weight, streams);
+        ggml_tensor * sum = hc_mul_mat(weight, streams);
         ggml_tensor * x = ggml_reshape_2d(c, sum, w.n_embd, T);
         x = ggml_rms_norm(c, x, w.rms_eps);
         x = ggml_mul(c, x, norm);
@@ -60,8 +119,8 @@ struct Builder {
                                 ggml_tensor * update) const {
         ggml_tensor * w2 = ggml_reshape_2d(c, write_w, 1, w.hc_streams);
         ggml_tensor * u = ggml_reshape_2d(c, update, 1, (int64_t) w.n_embd * T);
-        ggml_tensor * mixed = ggml_mul_mat(c, mix, streams);
-        ggml_tensor * added = ggml_mul_mat(c, w2, u);
+        ggml_tensor * mixed = hc_mul_mat(mix, streams);
+        ggml_tensor * added = hc_mul_mat(w2, u);
         return ggml_add(c, mixed, added);
     }
 

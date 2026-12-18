@@ -6,6 +6,8 @@
 
 #include <vector>
 
+#include <cstddef>
+
 struct ggml_backend_sched;
 typedef struct ggml_backend_sched * ggml_backend_sched_t;
 
@@ -13,6 +15,19 @@ namespace luce::common {
 
 // Maximum graph nodes / tensors allocated per forward graph.
 constexpr int kNemochonkGraphNodes = 32768;
+
+// Transient prefill graph memory budget (bytes) for the per-chunk masks and
+// indexer scores (F32 base mask, sparse scores/mask, F16 mask, tiled top-k
+// workspace). These buffers grow with kv_len * n_tokens, so long-context
+// prefill shrinks the chunk width to keep them within this budget; short
+// context keeps the configured chunk. Override with NEMOCHONK_PREFILL_MEM_MB
+// (0 disables adaptive chunking).
+size_t nemochonk_prefill_mem_budget_bytes();
+
+// Effective chunk width for a chunk starting at absolute position `pos0`,
+// bounded by `want`; depends only on `pos0` (plus the cache geometry) so cold
+// and restored prefills cut chunks at identical boundaries.
+int nemochonk_prefill_chunk_for_pos(int pos0, int want, int max_ctx, int max_ctx_pad);
 
 // Build and run one forward pass of `n_tokens` tokens starting at absolute
 // position `pos0`. `embed` is F32 [n_embd, n_tokens] on the host. Writes the

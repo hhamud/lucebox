@@ -104,10 +104,28 @@ bool NemochonkBackend::init() {
         return false;
     }
 
+    // Load the vision projector first: when it lives on the target device,
+    // the model loader's free-memory budget then leaves room for it instead
+    // of placing expert layers over it.
+    if (!cfg_.mmproj_path.empty() && !load_vision()) {
+        return false;
+    }
+
     const int max_ctx = cfg_.device.max_ctx > 0 ? cfg_.device.max_ctx : 8192;
     if (!load_nemochonk_model(cfg_.model_path, backend_, expert_backend_, max_ctx, w_)) {
         std::fprintf(stderr, "[nemochonk] model load failed: %s\n", luce_last_error());
         return false;
+    }
+    if (image_input_) {
+        if (w_.img_id < 0 || w_.img_break_id < 0 || w_.img_end_id < 0) {
+            std::fprintf(stderr, "[vision] this model's vocabulary lacks [IMG]/[IMG_BREAK]/[IMG_END]\n");
+            return false;
+        }
+        if (w_.n_embd != vision_config_.language_dimension) {
+            std::fprintf(stderr, "[vision] projector width %d does not match model width %d\n",
+                         vision_config_.language_dimension, w_.n_embd);
+            return false;
+        }
     }
 
     if (!create_nemochonk_cache(backend_, w_, max_ctx, cache_)) {
@@ -195,7 +213,8 @@ bool NemochonkBackend::forward_embed(const float * embed, int n_tokens, int pos0
 
 bool NemochonkBackend::prefill_range(const std::vector<int32_t> & tokens, int begin, int end,
                                      const std::vector<int> & restore_points,
-                                     const DaemonIO & io, int snap_slot, int snap_pos) {
+                                     const DaemonIO & io, int snap_slot, int snap_pos,
+                                     const NemochonkImageRows * images) {
     const int n_embd = w_.n_embd;
     std::vector<float> embed_buf;
     // Cold and restored prefills share boundaries: each restore point (and the
@@ -223,12 +242,19 @@ bool NemochonkBackend::prefill_range(const std::vector<int32_t> & tokens, int be
             }
         }
         if (limit <= pos) limit = end;
-        const int n = std::min(chunk_, limit - pos);
+        // Shrink chunks as the KV cache grows so the per-chunk masks, indexer
+        // scores and top-k workspace stay bounded; short context is unchanged.
+        const int step = nemochonk_prefill_chunk_for_pos(
+            pos, chunk_, cache_.max_ctx, cache_.max_ctx_pad);
+        const int n = std::min(step, limit - pos);
         embed_buf.resize((size_t) n_embd * n);
         if (!w_.embedder.embed(tokens.data() + pos, n, embed_buf.data())) {
             set_last_error("nemochonk: embedding failed");
             return false;
         }
+        // Image rows replace the token embeddings at [IMG]/[IMG_BREAK]
+        // positions; chunk boundaries may split an image span.
+        if (images) images->overwrite(embed_buf.data(), pos, n, n_embd);
         if (!forward_embed(embed_buf.data(), n, pos, last_logits_)) {
             return false;
         }
@@ -336,11 +362,30 @@ GenerateResult NemochonkBackend::generate_impl(const GenerateRequest & req,
         return result;
     }
 
+    NemochonkImageRows image_rows;
+    const NemochonkImageRows * images = nullptr;
+    if (req.images) {
+        if (!image_input_ || !vision_) {
+            result.fail(GenerateErrorCode::BackendSpecific, "this model was started without --mmproj");
+            out_io.emit(-1);
+            return result;
+        }
+        const auto * prompt = dynamic_cast<const NemochonkImagePrompt *>(req.images.get());
+        std::string image_error = "image binding does not match the prompt";
+        if (!prompt || prompt->owner != this || !prompt->matches(req.prompt) ||
+            !encode_images(*prompt, image_rows, image_error)) {
+            result.fail(GenerateErrorCode::BackendSpecific, image_error);
+            out_io.emit(-1);
+            return result;
+        }
+        images = &image_rows;
+    }
+
     cache_.cur_pos = 0;
     reset_recurrent_state();
     const auto t_pre0 = std::chrono::steady_clock::now();
     if (!prefill_range(req.prompt, 0, (int) req.prompt.size(), req.restore_points, out_io,
-                       req.snap_slot, req.snap_pos)) {
+                       images ? -1 : req.snap_slot, images ? -1 : req.snap_pos, images)) {
         result.prefill_s = seconds_since(t_pre0);
         if (out_io.is_cancelled()) {
             result.fail(GenerateErrorCode::Cancelled, "cancelled during prefill");
@@ -370,6 +415,14 @@ GenerateResult NemochonkBackend::restore_and_generate_impl(int slot,
                                                            const DaemonIO & io) {
     GenerateResult result;
     DaemonIO out_io = io.with_token_callback(req.on_token);
+    if (req.images) {
+        // A snapshot is keyed by tokens, and image marker tokens do not
+        // identify which image stood behind them.
+        result.fail(GenerateErrorCode::BackendSpecific,
+                    "image requests cannot resume from a snapshot");
+        out_io.emit(-1);
+        return result;
+    }
     if (req.prompt.empty()) {
         result.fail(GenerateErrorCode::PrefillFailed, "empty prompt");
         out_io.emit(-1);
@@ -426,7 +479,7 @@ GenerateResult NemochonkBackend::restore_and_generate_impl(int slot,
     const auto t_pre0 = std::chrono::steady_clock::now();
     if (snap.cur_pos < (int) req.prompt.size()) {
         if (!prefill_range(req.prompt, snap.cur_pos, (int) req.prompt.size(), req.restore_points,
-                           out_io, req.snap_slot, req.snap_pos)) {
+                           out_io, req.snap_slot, req.snap_pos, nullptr)) {
             result.prefill_s = seconds_since(t_pre0);
             if (out_io.is_cancelled()) {
                 result.fail(GenerateErrorCode::Cancelled, "cancelled during prefill");
@@ -553,6 +606,12 @@ bool NemochonkBackend::handle_compress(const std::string & line, const DaemonIO 
 void NemochonkBackend::free_drafter() {}
 
 void NemochonkBackend::shutdown() {
+    vision_.reset();  // its projector buffer lives on vision_backend_
+    if (vision_backend_owned_ && vision_backend_) {
+        ggml_backend_free(vision_backend_);
+        vision_backend_ = nullptr;
+        vision_backend_owned_ = false;
+    }
     for (int i = 0; i < PREFIX_SLOTS; ++i) {
         free_nemochonk_snapshot(snapshots_[i]);
     }

@@ -312,6 +312,8 @@ std::unique_ptr<ModelBackend> construct_backend(
     } else if (arch == "nemochonk") {
         NemochonkBackendConfig cfg;
         cfg.model_path = model.path;
+        cfg.mmproj_path = model.mmproj_path.value_or("");
+        cfg.mmproj_gpu = model.mmproj_device ? model.mmproj_device->gpu : -1;
         cfg.device = placement.target;
         cfg.expert_device = placement.expert;
         cfg.chunk = execution.chunk;

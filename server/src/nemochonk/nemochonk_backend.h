@@ -8,11 +8,14 @@
 #include "nemochonk_cache.h"
 #include "nemochonk_loader.h"
 #include "nemochonk_graph.h"
+#include "nemochonk_vision.h"
+#include "nemochonk_image_prompt.h"
 
 #include "ggml.h"
 #include "ggml-backend.h"
 
 #include <chrono>
+#include <memory>
 #include <optional>
 #include <random>
 #include <string>
@@ -27,6 +30,8 @@ struct NemochonkBackendConfig {
     std::string     model_path;
     DevicePlacement device;
     std::optional<DevicePlacement> expert_device;  // routed expert stacks
+    std::string     mmproj_path;                   // vision projector; empty = text only
+    int             mmproj_gpu = -1;               // optional GPU for the projector (-1 = target)
     int             chunk     = 512;
     int             stream_fd = -1;
 };
@@ -55,6 +60,16 @@ public:
     bool park(ParkTarget target) override;
     bool unpark(ParkTarget target) override;
     bool is_target_parked() const override { return parked_; }
+
+    // Image input (--mmproj): Pixtral vision tower + NemoChonk [IMG] layout.
+    bool supports_images() const override { return image_input_; }
+    std::string image_placeholder() const override;
+    ImagePrepareStatus prepare_images(std::vector<int32_t> & tokens,
+                                      std::vector<EncodedImage> images,
+                                      uint64_t context_capacity,
+                                      uint64_t output_reserve,
+                                      ImagePromptHandle & payload,
+                                      std::string & error) const override;
 
     GenerateResult generate_impl(const GenerateRequest & req,
                                  const DaemonIO & io) override;
@@ -98,13 +113,25 @@ private:
 
     NemochonkSnapshot      snapshots_[PREFIX_SLOTS];
 
+    // Vision projector state (loaded before the target weights so NemoChonk's
+    // target-device expert placement accounts for its memory).
+    bool                           image_input_ = false;
+    vision::PixtralVisionConfig    vision_config_;
+    std::unique_ptr<vision::PixtralVisionTower> vision_;
+    ggml_backend_t                 vision_backend_ = nullptr;
+    bool                           vision_backend_owned_ = false;
+
     bool create_scheduler();
     void reset_recurrent_state();
+    bool load_vision();
+    bool encode_images(const NemochonkImagePrompt & prompt,
+                       NemochonkImageRows & rows, std::string & error);
     bool forward_embed(const float * embed, int n_tokens, int pos0,
                        std::vector<float> & logits);
     bool prefill_range(const std::vector<int32_t> & tokens, int begin, int end,
                        const std::vector<int> & restore_points,
-                       const DaemonIO & io, int snap_slot, int snap_pos);
+                       const DaemonIO & io, int snap_slot, int snap_pos,
+                       const NemochonkImageRows * images);
     bool decode_loop(const GenerateRequest & req, const DaemonIO & io,
                      ThinkingBudget & budget, GenerateResult & result,
                      std::chrono::steady_clock::time_point t_decode_begin);

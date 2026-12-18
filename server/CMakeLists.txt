@@ -595,7 +595,10 @@ add_library(luce_common STATIC
     src/nemochonk/nemochonk_loader.cpp
     src/nemochonk/nemochonk_cache.cpp
     src/nemochonk/nemochonk_graph.cpp
+    src/nemochonk/nemochonk_vision.cpp
+    src/nemochonk/nemochonk_image_prompt.cpp
     src/nemochonk/nemochonk_backend.cpp
+    src/nemochonk/nemochonk_backend_images.cpp
     src/inkling2/inkling2_loader.cpp
     src/inkling2/inkling2_cache.cpp
     src/inkling2/inkling2_graph.cpp

@@ -163,6 +163,9 @@ struct NemoChonkWeights {
 
     int32_t eos_id = -1;
     int32_t eos_chat_id = -1;
+    int32_t img_id = -1;        // [IMG] (10)
+    int32_t img_break_id = -1;  // [IMG_BREAK] (12)
+    int32_t img_end_id = -1;    // [IMG_END] (13)
 
     bool expert_split = false;
 };
