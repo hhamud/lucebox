@@ -1626,9 +1626,10 @@ static bool apply_expert_device(const DevicePlacement & expert,
     const DevicePlacement & target = plan.placement().target;
     const bool qwen4exp = plan.arch() == "qwen4exp";
     const bool inkling2 = luce::common::arch_is_inkling2_family(plan.arch());
-    if (!luce::common::arch_is_deepseek4_family(plan.arch()) && !qwen4exp && !inkling2) {
+    const bool nemochonk = plan.arch() == "nemochonk";
+    if (!luce::common::arch_is_deepseek4_family(plan.arch()) && !qwen4exp && !inkling2 && !nemochonk) {
         std::fprintf(stderr,
-            "[server] --expert-device is only valid for DeepSeek V4 / V4.1, Qwen3.8-Flash-Next, and Inkling 2 models "
+            "[server] --expert-device is only valid for DeepSeek V4 / V4.1, Qwen3.8-Flash-Next, Inkling 2, and NemoChonk models "
             "(detected '%s')\n",
             plan.arch().c_str());
         return false;
@@ -1646,7 +1647,7 @@ static bool apply_expert_device(const DevicePlacement & expert,
         std::fprintf(stderr, "[server] --expert-device must differ from the target device\n");
         return false;
     }
-    if (qwen4exp || inkling2) return true;
+    if (qwen4exp || inkling2 || nemochonk) return true;
     const std::string gpu = std::to_string(expert.gpu);
     set_environment_variable("LUCE_DS4_MOE_TP", "1", true);
     set_environment_variable("LUCE_DS4_MOE_TP_INPROC", "1", true);
@@ -2340,6 +2341,16 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
                              "pass one\n");
         return 1;
     }
+    // NemoChonk ships its chat template inside the GGUF metadata; use it when
+    // no codec or explicit template was chosen.
+    if (!chat_codec_set && sconfig.chat_codec.empty() && sconfig.chat_template_src.empty() &&
+        general_arch == "nemochonk" && !tokenizer.chat_template().empty()) {
+        sconfig.chat_template_src = tokenizer.chat_template();
+        sconfig.chat_template_path = backend_model.path + " (tokenizer.chat_template)";
+        std::fprintf(stderr,
+            "[server] loaded chat template from GGUF tokenizer.chat_template (%zu bytes)\n",
+            sconfig.chat_template_src.size());
+    }
     if (!sconfig.chat_codec.empty()) {
         std::fprintf(stderr, "[server] chat codec %s renders the prompt\n",
                      make_chat_codec(sconfig.chat_codec)->id().c_str());
@@ -2735,6 +2746,7 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
         if (marker.empty()) {
             marker = (arch == "gemma4") ? "<channel|>"
                    : luce::common::arch_is_inkling2_family(arch) ? "<|end_message|>"
+                   : arch == "nemochonk" ? "[/THINK]"
                    : "</think>";
         }
         const std::string close_text = card.thinking_terminator_hint.empty()

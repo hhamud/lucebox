@@ -3248,9 +3248,10 @@ void apply_request_reasoning(
     // Explicit thinking budgets override reasoning-effort tiers. Template
     // kwargs can still override whether the rendered prompt enables thinking.
     // Default: thinking OFF (Qwen3.6 thinking wrecks DFlash acceptance
-    // rates; clients opt in explicitly). Qwen3.8-Flash-Next's own template
-    // thinks by default, so it keeps the budget envelope on unless disabled.
-    bool enable_thinking = config.arch == "qwen4exp";
+    // rates; clients opt in explicitly). Qwen3.8-Flash-Next's and NemoChonk's
+    // own templates think by default, so they keep the budget envelope on
+    // unless disabled.
+    bool enable_thinking = config.arch == "qwen4exp" || config.arch == "nemochonk";
     int request_budget_tokens = -1;
     int request_reply_budget = -1;
     int effort_phase1_cap = -1;
@@ -3529,12 +3530,18 @@ bool HttpServer::render_messages_to_text(
         const std::string & eos = tokenizer_.eos_id() >= 0
             ? tokenizer_.raw_token(tokenizer_.eos_id())
             : std::string();
+        std::string template_effort;
+        if (config_.arch == "qwen4exp") {
+            template_effort = qwen4exp_template_effort(req.reasoning_effort);
+        } else if (config_.arch == "nemochonk") {
+            template_effort = nemochonk_template_effort(req.reasoning_effort);
+        }
         try {
             rendered = render_chat_template_jinja(
                 config_.chat_template_src, chat_messages, bos, eos,
                 add_generation_prompt,
                 req.thinking_enabled, tools_json,
-                config_.arch == "qwen4exp" ? qwen4exp_template_effort(req.reasoning_effort) : std::string(),
+                template_effort,
                 req.preserve_thinking);
         } catch (const std::exception & e) {
             error = std::string("chat template (jinja) render failed: ") + e.what();
@@ -7431,8 +7438,11 @@ json HttpServer::memory_json() const {
 }
 
 bool HttpServer::think_tags_are_tokens() const {
-    return chat_codec_ &&
-        (think_close_token(tokenizer_) >= 0 || chat_codec_->id().rfind("inkling2/", 0) == 0);
+    // NemoChonk has no chat codec (it renders through its GGUF Jinja template)
+    // but its [THINK]/[/THINK] control tokens are still thinking boundaries.
+    return config_.arch == "nemochonk" ||
+        (chat_codec_ &&
+         (think_close_token(tokenizer_) >= 0 || chat_codec_->id().rfind("inkling2/", 0) == 0));
 }
 
 bool HttpServer::save_generated_turn(
@@ -7899,6 +7909,11 @@ std::unique_ptr<SseEmitter> HttpServer::make_sse_emitter(
         req.started_in_thinking,
         tool_checks::tool_calls_allowed(req.tool_choice, req.tool_checks_pass));
     emitter->set_chat_codec(chat_codec_.get());
+    if (config_.arch == "nemochonk") {
+        // Mistral/NemoChonk reasoning boundaries are control tokens, not
+        // the generic </think> text.
+        emitter->set_think_token_markers("[THINK]", "[/THINK]");
+    }
     emitter->set_think_tags_are_tokens(think_tags_are_tokens());
     emitter->set_thinking_opt_in(req.thinking_opt_in);
     if (req.stream) {

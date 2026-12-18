@@ -9,6 +9,7 @@
 #include "qwen35moe_backend.h"
 #include "bailingmoe3_backend.h"
 #include "qwen4exp_backend.h"
+#include "nemochonk_backend.h"
 #include "laguna_backend.h"
 #include "laguna_layer_split_adapter.h"
 #include "qwen3_backend.h"
@@ -107,6 +108,7 @@ LUCE_CHECK_ARCH("deepseek4", DeepSeek4BackendConfig, DeepSeek4LayerSplitAdapterC
 LUCE_CHECK_ARCH("deepseek41", DeepSeek4BackendConfig, DeepSeek4LayerSplitAdapterConfig);
 LUCE_CHECK_ARCH("inkling2_loop", Inkling2BackendConfig, NoLayerSplitConfig);
 LUCE_CHECK_ARCH("inkling2",      Inkling2BackendConfig, NoLayerSplitConfig);
+LUCE_CHECK_ARCH("nemochonk",  NemochonkBackendConfig, NoLayerSplitConfig);
 
 // These sit outside the bundle because the field-presence trait cannot
 // separate qwen35 from qwen35moe: they share Qwen35Config, while the factory
@@ -162,6 +164,8 @@ static_assert(std::is_same_v<
     decltype(DeepSeek4LayerSplitAdapterConfig{}.target_path), std::string>);
 static_assert(std::is_same_v<
     decltype(Inkling2BackendConfig{}.model_path), std::string>);
+static_assert(std::is_same_v<
+    decltype(NemochonkBackendConfig{}.model_path), std::string>);
 
 std::unique_ptr<ModelBackend> construct_backend(
     const BackendPlan & plan) {
@@ -301,6 +305,21 @@ std::unique_ptr<ModelBackend> construct_backend(
         auto backend = std::make_unique<Qwen4ExpBackend>(std::move(cfg));
         if (!backend->init()) {
             std::fprintf(stderr, "[backend_factory] Qwen4ExpBackend init failed\n");
+            return nullptr;
+        }
+        return backend;
+
+    } else if (arch == "nemochonk") {
+        NemochonkBackendConfig cfg;
+        cfg.model_path = model.path;
+        cfg.device = placement.target;
+        cfg.expert_device = placement.expert;
+        cfg.chunk = execution.chunk;
+        cfg.stream_fd = execution.stream_fd;
+
+        auto backend = std::make_unique<NemochonkBackend>(std::move(cfg));
+        if (!backend->init()) {
+            std::fprintf(stderr, "[backend_factory] NemochonkBackend init failed\n");
             return nullptr;
         }
         return backend;

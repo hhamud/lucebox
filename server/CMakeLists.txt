@@ -568,6 +568,7 @@ set(LUCE_SRC_INCLUDE_DIRS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/qwen35moe
     ${CMAKE_CURRENT_SOURCE_DIR}/src/bailingmoe3
     ${CMAKE_CURRENT_SOURCE_DIR}/src/qwen4exp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/nemochonk
     ${CMAKE_CURRENT_SOURCE_DIR}/src/laguna
     ${CMAKE_CURRENT_SOURCE_DIR}/src/qwen3
     ${CMAKE_CURRENT_SOURCE_DIR}/src/pflash
@@ -591,6 +592,10 @@ add_library(luce_common STATIC
     src/qwen4exp/qwen4exp_batch_engine.cpp
     src/qwen4exp/qwen4exp_backend.cpp
     src/qwen4exp/qwen4exp_hot.cpp
+    src/nemochonk/nemochonk_loader.cpp
+    src/nemochonk/nemochonk_cache.cpp
+    src/nemochonk/nemochonk_graph.cpp
+    src/nemochonk/nemochonk_backend.cpp
     src/inkling2/inkling2_loader.cpp
     src/inkling2/inkling2_cache.cpp
     src/inkling2/inkling2_graph.cpp
