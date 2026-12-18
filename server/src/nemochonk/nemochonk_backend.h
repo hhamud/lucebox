@@ -36,6 +36,8 @@ struct NemochonkBackendConfig {
     int             stream_fd = -1;
 };
 
+class NemochonkBatchEngine;
+
 class NemochonkBackend final : public ModelBackend {
 public:
     explicit NemochonkBackend(NemochonkBackendConfig cfg);
@@ -73,6 +75,7 @@ public:
 
     GenerateResult generate_impl(const GenerateRequest & req,
                                  const DaemonIO & io) override;
+    BatchEngine * batch_engine() override;
 
     bool snapshot_save(int slot) override;
     void snapshot_free(int slot) override;
@@ -93,6 +96,7 @@ public:
     void shutdown() override;
 
 private:
+    friend class NemochonkBatchEngine;
     static constexpr int PREFIX_SLOTS = 64;
 
     NemochonkBackendConfig cfg_;
@@ -101,6 +105,8 @@ private:
     ggml_backend_t         snap_backend_   = nullptr;  // host (CPU) snapshot storage
     ggml_backend_t         cpu_backend_    = nullptr;
     ggml_backend_sched_t   sched_          = nullptr;
+    ggml_backend_sched_t   draft_sched_    = nullptr;  // MTP draft graphs (own addresses)
+    ggml_backend_sched_t   kv_sched_       = nullptr;  // MTP KV catch-up graphs
     NemoChonkWeights       w_;
     NemochonkCache         cache_;
     int                    chunk_          = 512;
@@ -111,7 +117,13 @@ private:
     std::mt19937_64        sampler_rng_{std::random_device{}()};
     std::vector<float>     last_logits_;
 
+    // MTP speculative decode state.
+    std::vector<float>     pending_h_;      // target hidden at cur_pos-1
+    int                    mtp_depth_ = 0;
+    bool                   mtp_spec_ok_ = false;
+
     NemochonkSnapshot      snapshots_[PREFIX_SLOTS];
+    std::unique_ptr<NemochonkBatchEngine> batch_engine_;
 
     // Vision projector state (loaded before the target weights so NemoChonk's
     // target-device expert placement accounts for its memory).
@@ -128,6 +140,10 @@ private:
                        NemochonkImageRows & rows, std::string & error);
     bool forward_embed(const float * embed, int n_tokens, int pos0,
                        std::vector<float> & logits);
+    bool forward_embed_ex(const float * embed, int n_tokens, int pos0,
+                          bool all_logits, bool want_hidden, bool verify,
+                          std::vector<float> & logits, std::vector<float> & hidden);
+    bool mtp_rollback(int total_rows, int retained_rows);
     bool prefill_range(const std::vector<int32_t> & tokens, int begin, int end,
                        const std::vector<int> & restore_points,
                        const DaemonIO & io, int snap_slot, int snap_pos,

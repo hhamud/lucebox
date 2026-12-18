@@ -41,4 +41,44 @@ bool nemochonk_graph_forward(ggml_backend_t target_backend,
                              const float * embed,
                              std::vector<float> & out_logits);
 
+// Extended target forward: optionally return logits for every token row
+// (`all_logits`, verify batches) and the final normalized hidden rows
+// (`out_hidden` [n_embd, n_tokens]). `verify` selects the read-only mapped
+// GDN verify kernel and captures replay logs + conv windows for rollback.
+bool nemochonk_graph_forward_ex(ggml_backend_t target_backend,
+                                ggml_backend_t expert_backend,
+                                ggml_backend_sched_t sched,
+                                const NemoChonkWeights & w,
+                                NemochonkCache & cache,
+                                int pos0, int n_tokens,
+                                const float * embed,
+                                bool all_logits, bool want_hidden, bool verify,
+                                std::vector<float> & out_logits,
+                                std::vector<float> & out_hidden,
+                                bool lazy_logits = false,
+                                ggml_tensor ** out_logits_tensor = nullptr);
+
+// MTP draft layer: KV-only catch-up for `n_tokens` tokens at positions
+// [pos0, pos0+n_tokens), paired with the shifted hidden rows.
+bool nemochonk_mtp_kv_update(ggml_backend_t target_backend,
+                             ggml_backend_t expert_backend,
+                             ggml_backend_sched_t sched,
+                             const NemoChonkWeights & w,
+                             NemochonkCache & cache,
+                             int pos0, int n_tokens,
+                             const float * embed, const float * hidden);
+
+// One MTP draft step (T=1) at absolute position `pos`, returning the MTP
+// hidden row (for chaining) and vocab logits.
+bool nemochonk_mtp_draft(ggml_backend_t target_backend,
+                         ggml_backend_t expert_backend,
+                         ggml_backend_sched_t sched,
+                         const NemoChonkWeights & w,
+                         NemochonkCache & cache,
+                         int pos,
+                         const float * embed, const float * hidden,
+                         int32_t & out_best,
+                         std::vector<float> & out_hidden,
+                         std::vector<float> * out_logits_opt = nullptr);
+
 }  // namespace luce::common

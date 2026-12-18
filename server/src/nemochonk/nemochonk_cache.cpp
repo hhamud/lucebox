@@ -2,6 +2,9 @@
 #include "nemochonk_cache.h"
 
 #include "ggml-backend.h"
+#include "ggml-alloc.h"
+#include "ggml-cuda.h"
+#include "ggml-cuda-gdn-chain.h"
 
 #include <algorithm>
 #include <climits>
@@ -120,7 +123,8 @@ bool create_nemochonk_cache(ggml_backend_t backend, const NemoChonkWeights & w,
         if (L.attn_kind == NemoChonkAttnKind::Attn) ++count_attn;
         else ++count_recr;
     }
-    const size_t n_tensors = (size_t) count_attn * 3 + (size_t) count_recr * 2;
+    const size_t n_tensors = (size_t) count_attn * 3 + (size_t) count_recr * 2 +
+                             (w.mtp.present ? 4 + (size_t) count_recr * (1 + 1 + NEMOCHONK_MTP_MAX_VERIFY) : 0);
     ggml_init_params ip{};
     ip.mem_size = ggml_tensor_overhead() * (n_tensors + 8) + 4096;
     ip.no_alloc = true;
@@ -165,6 +169,58 @@ bool create_nemochonk_cache(ggml_backend_t backend, const NemoChonkWeights & w,
         }
     }
 
+    out.mtp_k = nullptr;
+    out.mtp_v = nullptr;
+    out.mtp_indexer_k = nullptr;
+    out.mtp_max_ctx = 0;
+    out.mtp_max_ctx_pad = 0;
+    if (w.mtp.present) {
+        const int cap = std::min(pad, (NEMOCHONK_MTP_CACHE_TOKENS / 256) * 256);
+        if (cap > 0) {
+            out.mtp_max_ctx = cap;
+            out.mtp_max_ctx_pad = cap;
+            out.mtp_k = ggml_new_tensor_3d(out.ctx, GGML_TYPE_F16, head_dim, cap, 1);
+            out.mtp_v = ggml_new_tensor_3d(out.ctx, GGML_TYPE_F16, head_dim, cap, 1);
+            out.mtp_indexer_k = ggml_new_tensor_2d(out.ctx, GGML_TYPE_F16, idx_dim, cap);
+            ggml_set_name(out.mtp_k, "mtp_cache_k");
+            ggml_set_name(out.mtp_v, "mtp_cache_v");
+            ggml_set_name(out.mtp_indexer_k, "mtp_cache_idx");
+        }
+        if (ggml_backend_is_cuda(backend) &&
+            ggml_backend_cuda_gdn_chain_uses_grouped_cols(
+                ggml_backend_cuda_get_device_id(backend), w.ssm_d_state)) {
+            out.verify_rollback_ok = true;
+            out.spec_slot0 = ggml_new_tensor_1d(out.ctx, GGML_TYPE_I32, 1);
+            ggml_set_name(out.spec_slot0, "spec_slot0");
+            const int64_t ssm_d = w.ssm_d_state;
+            const int64_t ssm_h = w.ssm_n_group;
+            const int64_t ssm_v = w.ssm_d_inner / w.ssm_n_group;
+            const int64_t channels = ssm_h * (ssm_d + w.ssm_householder * (ssm_d + ssm_v));
+            const int64_t conv_cols = w.ssm_d_conv - 1;
+            const int64_t log_elems = (2 * ssm_d + 1) * ssm_h * NEMOCHONK_MTP_MAX_VERIFY * w.ssm_householder;
+            out.spec_log.assign(n_layer, nullptr);
+            out.spec_conv.assign(n_layer, nullptr);
+            out.spec_conv_rows.assign(n_layer, {});
+            for (int il = 0; il < n_layer; ++il) {
+                if (w.layers[il].attn_kind == NemoChonkAttnKind::Attn) continue;
+                out.spec_log[il] = ggml_new_tensor_1d(out.ctx, GGML_TYPE_F32, log_elems);
+                out.spec_conv[il] = ggml_new_tensor_3d(out.ctx, GGML_TYPE_F32, conv_cols, channels,
+                                                      NEMOCHONK_MTP_MAX_VERIFY);
+                char name[64];
+                std::snprintf(name, sizeof(name), "spec_log_%03d", il);
+                ggml_set_name(out.spec_log[il], name);
+                std::snprintf(name, sizeof(name), "spec_conv_%03d", il);
+                ggml_set_name(out.spec_conv[il], name);
+                out.spec_conv_rows[il].reserve((size_t) NEMOCHONK_MTP_MAX_VERIFY);
+                for (int t = 0; t < NEMOCHONK_MTP_MAX_VERIFY; ++t) {
+                    out.spec_conv_rows[il].push_back(ggml_view_2d(out.ctx, out.spec_conv[il],
+                        conv_cols, channels, out.spec_conv[il]->nb[1],
+                        (size_t) t * out.spec_conv[il]->nb[2]));
+                }
+            }
+        }
+    }
+
     out.buf = ggml_backend_alloc_ctx_tensors(out.ctx, backend);
     if (!out.buf) {
         ggml_free(out.ctx);
@@ -174,6 +230,10 @@ bool create_nemochonk_cache(ggml_backend_t backend, const NemoChonkWeights & w,
         return false;
     }
     ggml_backend_buffer_clear(out.buf, 0);
+    if (out.spec_slot0) {
+        const int32_t slab = 0;
+        ggml_backend_tensor_set(out.spec_slot0, &slab, 0, sizeof slab);
+    }
     out.backend = backend;
     out.max_ctx = max_ctx;
     out.max_ctx_pad = pad;
@@ -190,6 +250,16 @@ void free_nemochonk_cache(NemochonkCache & c) {
     if (c.ctx) { ggml_free(c.ctx); c.ctx = nullptr; }
     c.k.clear(); c.v.clear(); c.indexer_k.clear();
     c.state.clear(); c.conv.clear();
+    c.mtp_k = nullptr; c.mtp_v = nullptr; c.mtp_indexer_k = nullptr;
+    c.mtp_max_ctx = 0; c.mtp_max_ctx_pad = 0;
+    c.spec_slot0 = nullptr;
+    c.spec_log.clear(); c.spec_conv.clear(); c.spec_conv_rows.clear();
+    c.verify_rollback_ok = false;
+    for (NemochonkCache::StableCtx & e : c.stable_ctxs) {
+        if (e.gallocr) ggml_gallocr_free((ggml_gallocr_t) e.gallocr);
+        if (e.ctx) ggml_free(e.ctx);
+    }
+    c.stable_ctxs.clear();
     c.backend = nullptr;
     c.cur_pos = 0;
 }

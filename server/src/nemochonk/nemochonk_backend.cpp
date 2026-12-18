@@ -1,12 +1,14 @@
 // NemochonkBackend implementation: serial prefill/decode with two-device
 // scheduler (dense weights on target, routed experts on expert device).
 #include "nemochonk_backend.h"
+#include "nemochonk_batch_engine.h"
 
 #include "common/peer_access.h"
 #include "common/sampler.h"
 #include "common/snapshot_backend.h"
 
 #include "ggml-cuda.h"
+#include "ggml-cuda-gdn-chain.h"
 
 #include <algorithm>
 #include <chrono>
@@ -58,17 +60,30 @@ bool NemochonkBackend::create_scheduler() {
     // waits for cross-backend inputs) with a single input copy, which is faster
     // and uses less graph workspace than either parallel=4 copies or serial.
     // Env NEMOCHONK_PROFILE=1 prints per-forward/decode timing breakdowns.
-    sched_ = ggml_backend_sched_new(backends, nullptr, n_backends,
+    auto make_sched = [&]() -> ggml_backend_sched_t {
+        ggml_backend_sched_t s = ggml_backend_sched_new(backends, nullptr, n_backends,
                                     kNemochonkGraphNodes, /*parallel=*/true, /*op_offload=*/false);
+        if (!s) return nullptr;
+        ggml_backend_sched_set_n_copies(s, 1);
+        ggml_backend_sched_set_late_cross_input_split(s, true);
+        return s;
+    };
+    sched_ = make_sched();
     if (!sched_) return false;
-    ggml_backend_sched_set_n_copies(sched_, 1);
-    ggml_backend_sched_set_late_cross_input_split(sched_, true);
+    draft_sched_ = make_sched();
+    if (!draft_sched_) return false;
+    kv_sched_ = make_sched();
+    if (!kv_sched_) return false;
     ggml_backend_cuda_set_copy_tail(backend_, true);
     if (expert_backend_) ggml_backend_cuda_set_copy_tail(expert_backend_, true);
     return true;
 }
 
 bool NemochonkBackend::init() {
+    setenv("LUCE_NEMO_RMS_SCALE", "1", 0);
+    // The Manage launcher disables CUDA/HIP graphs by default; the direct
+    // cached verify/draft graphs rely on capture+replay for full speed.
+    unsetenv("GGML_CUDA_DISABLE_GRAPHS");
     if (cfg_.model_path.empty()) {
         std::fprintf(stderr, "[nemochonk] empty model path\n");
         return false;
@@ -133,11 +148,69 @@ bool NemochonkBackend::init() {
         return false;
     }
     chunk_ = cfg_.chunk > 0 ? cfg_.chunk : 512;
+    chunk_ = std::min(chunk_, 64);
     chunk_ = std::max(1, std::min(chunk_, cache_.max_ctx));
+    mtp_depth_ = 0;
+    mtp_spec_ok_ = false;
+    if (w_.mtp.present && cache_.mtp_k && cache_.verify_rollback_ok) {
+        int d = 2;
+        if (const char * v = std::getenv("NEMOCHONK_MTP_DEPTH")) {
+            d = std::atoi(v);
+        }
+        d = std::max(0, std::min(d, NEMOCHONK_MTP_MAX_DEPTH));
+        mtp_depth_ = d;
+        if (d > 0) mtp_spec_ok_ = true;
+    }
 
     if (!create_scheduler()) {
         std::fprintf(stderr, "[nemochonk] scheduler creation failed\n");
         return false;
+    }
+    // Warm the MTP verify and draft graphs so the first request does not pay
+    // HIP graph capture latency. The cache is cleared afterwards.
+    if (w_.mtp.present && cache_.mtp_k && cache_.verify_rollback_ok && mtp_depth_ > 0 &&
+        cache_.max_ctx >= 128) {
+        const int warm_pos = 64;
+        int32_t dummy_tok = 1;
+        std::vector<float> emb((size_t) w_.n_embd);
+        if (w_.embedder.embed(&dummy_tok, 1, emb.data())) {
+            std::vector<float> v_embed((size_t) w_.n_embd * 3);
+            for (int t = 0; t < 3; ++t)
+                std::memcpy(v_embed.data() + (size_t) t * w_.n_embd, emb.data(),
+                            sizeof(float) * (size_t) w_.n_embd);
+            std::vector<float> v_logits, v_hidden;
+            for (int p = 0; p < 3; ++p) {
+                nemochonk_graph_forward_ex(backend_, expert_backend_, sched_, w_, cache_,
+                                           warm_pos, 3, v_embed.data(), true, true, true,
+                                           v_logits, v_hidden);
+            }
+            std::vector<float> hidden((size_t) w_.n_embd, 0.0f);
+            for (int p = 0; p < 3; ++p) {
+                int32_t best = 0;
+                std::vector<float> d_hidden;
+                nemochonk_mtp_draft(backend_, expert_backend_, draft_sched_, w_, cache_,
+                                    warm_pos, emb.data(), hidden.data(), best, d_hidden, nullptr);
+            }
+        }
+        ggml_backend_buffer_clear(cache_.buf, 0);
+        if (cache_.spec_slot0) {
+            const int32_t slab = 0;
+            ggml_backend_tensor_set(cache_.spec_slot0, &slab, 0, sizeof slab);
+        }
+        cache_.cur_pos = 0;
+        pending_h_.clear();
+        last_logits_.clear();
+    }
+    // Two-slot concurrent serving engine (each slot owns a cache and MTP state).
+    {
+        auto engine = std::make_unique<NemochonkBatchEngine>(*this);
+        if (!engine->init()) {
+            std::fprintf(stderr, "[nemochonk] concurrent batch engine init failed\n");
+            return false;
+        }
+        batch_engine_ = std::move(engine);
+        std::printf("[nemochonk] concurrent serving: 2 slots, max_ctx=%d\n", cache_.max_ctx);
+        std::fflush(stdout);
     }
     std::printf("[nemochonk] loaded %s (%d layers, hidden=%d, vocab=%d, max_ctx=%d, chunk=%d, "
                 "expert=%s)\n",
@@ -146,6 +219,10 @@ bool NemochonkBackend::init() {
                 cfg_.expert_device ? ("gpu:" + std::to_string(cfg_.expert_device->gpu)).c_str() : "none");
     std::fflush(stdout);
     return true;
+}
+
+BatchEngine * NemochonkBackend::batch_engine() {
+    return batch_engine_.get();
 }
 
 void NemochonkBackend::print_ready_banner() const {
@@ -202,11 +279,50 @@ void NemochonkBackend::reset_recurrent_state() {
 
 bool NemochonkBackend::forward_embed(const float * embed, int n_tokens, int pos0,
                                      std::vector<float> & logits) {
-    if (!nemochonk_graph_forward(backend_, expert_backend_, sched_, w_, cache_,
-                                 pos0, n_tokens, embed, logits)) {
+    std::vector<float> unused_hidden;
+    return forward_embed_ex(embed, n_tokens, pos0, false, false, false, logits, unused_hidden);
+}
+
+bool NemochonkBackend::forward_embed_ex(const float * embed, int n_tokens, int pos0,
+                                        bool all_logits, bool want_hidden, bool verify,
+                                        std::vector<float> & logits, std::vector<float> & hidden) {
+    if (!nemochonk_graph_forward_ex(backend_, expert_backend_, sched_, w_, cache_,
+                                    pos0, n_tokens, embed, all_logits, want_hidden, verify,
+                                    logits, hidden)) {
         std::fprintf(stderr, "[nemochonk] forward failed at pos0=%d n=%d: %s\n",
                      pos0, n_tokens, luce_last_error());
         return false;
+    }
+    return true;
+}
+
+bool NemochonkBackend::mtp_rollback(int total_rows, int retained_rows) {
+    if (!cache_.verify_rollback_ok || retained_rows < 1 || retained_rows > total_rows) {
+        return false;
+    }
+    const int r = w_.ssm_householder;
+    std::vector<ggml_cuda_gdn_chain_commit_layer> layers;
+    layers.reserve((size_t) w_.n_layer);
+    for (int il = 0; il < w_.n_layer; ++il) {
+        if (il < (int) cache_.spec_log.size() && cache_.spec_log[il] && cache_.state[il]) {
+            layers.push_back({(const float *) cache_.spec_log[il]->data,
+                              (const float *) cache_.state[il]->data,
+                              (float *) cache_.state[il]->data});
+        }
+    }
+    if (layers.empty()) return false;
+    if (!ggml_backend_cuda_gdn_chain_commit(backend_, layers.data(), (int) layers.size(),
+                                            w_.ssm_d_state, w_.ssm_n_group,
+                                            (int64_t) total_rows * r, retained_rows * r)) {
+        return false;
+    }
+    for (int il = 0; il < w_.n_layer; ++il) {
+        if (il < (int) cache_.spec_conv_rows.size() &&
+            retained_rows - 1 < (int) cache_.spec_conv_rows[il].size() &&
+            cache_.spec_conv_rows[il][retained_rows - 1] && cache_.conv[il]) {
+            ggml_backend_tensor_copy_async(backend_, backend_,
+                cache_.spec_conv_rows[il][retained_rows - 1], cache_.conv[il]);
+        }
     }
     return true;
 }
@@ -255,8 +371,45 @@ bool NemochonkBackend::prefill_range(const std::vector<int32_t> & tokens, int be
         // Image rows replace the token embeddings at [IMG]/[IMG_BREAK]
         // positions; chunk boundaries may split an image span.
         if (images) images->overwrite(embed_buf.data(), pos, n, n_embd);
-        if (!forward_embed(embed_buf.data(), n, pos, last_logits_)) {
+        std::vector<float> chunk_hidden;
+        if (!forward_embed_ex(embed_buf.data(), n, pos, false, mtp_spec_ok_, false,
+                              last_logits_, chunk_hidden)) {
             return false;
+        }
+        if (mtp_spec_ok_) {
+            if (pos + n > cache_.mtp_max_ctx) {
+                mtp_spec_ok_ = false;
+                pending_h_.clear();
+            } else {
+                std::vector<float> hidden_in((size_t) n_embd * n);
+                if ((int) pending_h_.size() == n_embd) {
+                    std::memcpy(hidden_in.data(), pending_h_.data(), sizeof(float) * n_embd);
+                } else {
+                    std::fill(hidden_in.begin(), hidden_in.begin() + n_embd, 0.0f);
+                }
+                for (int j = 1; j < n; ++j) {
+                    std::memcpy(hidden_in.data() + (size_t) j * n_embd,
+                                chunk_hidden.data() + (size_t) (j - 1) * n_embd,
+                                sizeof(float) * n_embd);
+                }
+                if (!nemochonk_mtp_kv_update(backend_, expert_backend_, kv_sched_, w_, cache_,
+                                             pos, n, embed_buf.data(), hidden_in.data())) {
+                    std::fprintf(stderr, "[nemochonk-mtp] KV catch-up failed at pos=%d n=%d; disabling MTP\n", pos, n);
+                    mtp_spec_ok_ = false;
+                    pending_h_.clear();
+                } else {
+                    pending_h_.assign(chunk_hidden.end() - n_embd, chunk_hidden.end());
+                    if (std::getenv("NEMOCHONK_MTP_DEBUG")) {
+                        float tk[2] = {}, tv[2] = {}, ti[2] = {};
+                        ggml_backend_tensor_get(cache_.mtp_k, tk, (size_t) pos * cache_.mtp_k->nb[1], sizeof(tk));
+                        ggml_backend_tensor_get(cache_.mtp_v, tv, (size_t) pos * cache_.mtp_v->nb[1], sizeof(tv));
+                        ggml_backend_tensor_get(cache_.mtp_indexer_k, ti, (size_t) pos * cache_.mtp_indexer_k->nb[1], sizeof(ti));
+                        std::fprintf(stderr, "[mtp-debug] kv-update pos=%d k=%.4f,%.4f v=%.4f,%.4f idx=%.4f,%.4f h=%.4f,%.4f\n",
+                                     pos, tk[0], tk[1], tv[0], tv[1], ti[0], ti[1],
+                                     pending_h_[0], pending_h_[1]);
+                    }
+                }
+            }
         }
         cache_.cur_pos = pos + n;
         last_tok_ = tokens[pos + n - 1];
@@ -289,49 +442,297 @@ bool NemochonkBackend::decode_loop(const GenerateRequest & req, const DaemonIO &
     }
     std::vector<float> embed_buf((size_t) w_.n_embd);
     const bool prof = backend_profile_enabled();
+    const bool mtp_debug = std::getenv("NEMOCHONK_MTP_DEBUG") != nullptr;
+    int debug_rounds = 0;
     double sample_ms = 0.0, embed_ms = 0.0;
     int forward_calls = 0;
-    while ((int) result.tokens.size() < req.n_gen) {
-        const auto t_s0 = std::chrono::steady_clock::now();
-        int32_t tok = sample_logits(last_logits_.data(), vocab, sampler_,
-                                    result.tokens, sampler_rng_);
-        tok = budget.apply(tok).token;
-        if (prof) sample_ms += seconds_since(t_s0) * 1e3;
+
+    bool cancelled = false;
+    auto fail_decode = [&](GenerateErrorCode code, const char * message) -> bool {
+        result.decode_s = seconds_since(t_decode_begin);
+        result.fail(code, message);
+        return false;
+    };
+    // Emit one sampled token. Returns true while generation continues.
+    auto emit_commit = [&](int32_t t) -> bool {
         result.budget_forced_close = budget.forced_close();
-        result.tokens.push_back(tok);
-        io.emit(tok);
+        result.tokens.push_back(t);
+        io.emit(t);
         if (io.is_cancelled()) {
-            result.decode_s = seconds_since(t_decode_begin);
-            result.fail(GenerateErrorCode::Cancelled, "cancelled during decode");
+            cancelled = true;
             return false;
         }
-        const bool is_eos = (w_.eos_id >= 0 && tok == w_.eos_id) ||
-                            (w_.eos_chat_id >= 0 && tok == w_.eos_chat_id);
-        if (is_eos && !req.ignore_eos) break;
-        if ((int) result.tokens.size() >= req.n_gen) break;
+        const bool is_eos = (w_.eos_id >= 0 && t == w_.eos_id) ||
+                            (w_.eos_chat_id >= 0 && t == w_.eos_chat_id);
+        if (is_eos && !req.ignore_eos) return false;
+        if ((int) result.tokens.size() >= req.n_gen) return false;
+        return true;
+    };
 
+    const auto t_s0 = std::chrono::steady_clock::now();
+    int32_t tok = sample_logits(last_logits_.data(), vocab, sampler_,
+                                result.tokens, sampler_rng_);
+    tok = budget.apply(tok).token;
+    if (prof) sample_ms += seconds_since(t_s0) * 1e3;
+    bool cont = emit_commit(tok);
+    if (cancelled) return fail_decode(GenerateErrorCode::Cancelled, "cancelled during decode");
+
+    int32_t next_tok = tok;  // emitted, not yet processed by the target
+    int pos = cache_.cur_pos;
+    long long drafts_total = 0, accepted_total = 0, spec_steps = 0;
+    double draft_s = 0.0, verify_s = 0.0, accept_s = 0.0, rollback_s = 0.0, catchup_s = 0.0;
+
+    const bool spec_allowed = req.n_gen > 2 && !req.force_ar_decode && mtp_spec_ok_ &&
+                              w_.mtp.present && cache_.mtp_k && cache_.verify_rollback_ok &&
+                              mtp_depth_ > 0;
+    if (cont && spec_allowed) {
+        while (cont) {
+            const int remaining = req.n_gen - (int) result.tokens.size();
+            const int k = std::min({mtp_depth_, remaining, NEMOCHONK_MTP_MAX_DEPTH});
+            if (remaining < 2 || k < 1 || pos + k + 1 > cache_.max_ctx ||
+                pos + k > cache_.mtp_max_ctx ||
+                pending_h_.size() != (size_t) w_.n_embd) {
+                break;
+            }
+
+            // Draft k tokens by chaining the MTP layer.
+            const auto td0 = std::chrono::steady_clock::now();
+            std::vector<int32_t> dr((size_t) k);
+            std::vector<float> cur_hidden = pending_h_;
+            std::vector<float> cur_embed((size_t) w_.n_embd), d_hidden, d_logits;
+            int32_t feed = next_tok;
+            bool draft_ok = true;
+            for (int i = 0; i < k; ++i) {
+                int32_t best_tok = 0;
+                if (!w_.embedder.embed(&feed, 1, cur_embed.data()) ||
+                    !nemochonk_mtp_draft(backend_, expert_backend_, draft_sched_, w_, cache_,
+                                         pos + i, cur_embed.data(), cur_hidden.data(),
+                                         best_tok, d_hidden, mtp_debug ? &d_logits : nullptr)) {
+                    draft_ok = false;
+                    break;
+                }
+                if (mtp_debug && debug_rounds < 2 && i == 0) {
+                    size_t bad = 0;
+                    float lo = d_logits[0], hi = d_logits[0];
+                    for (int v = 0; v < vocab; ++v) {
+                        const float f = d_logits[(size_t) v];
+                        if (!std::isfinite(f)) ++bad;
+                        if (f < lo) lo = f;
+                        if (f > hi) hi = f;
+                    }
+                    std::fprintf(stderr, "[mtp-debug] draft i=0 argmax=%d best=%.3f lo=%.3f hi=%.3f bad=%zu h0=%.4f h1=%.4f\n",
+                                 best_tok, d_logits[(size_t) best_tok], lo, hi, bad, d_hidden[0], d_hidden[1]);
+                }
+                dr[(size_t) i] = best_tok;
+                feed = best_tok;
+                cur_hidden.swap(d_hidden);
+            }
+            draft_s += seconds_since(td0);
+            if (!draft_ok) {
+                mtp_spec_ok_ = false;
+                break;
+            }
+
+            // Verify the seed + drafts in one target forward.
+            const int T = k + 1;
+            std::vector<int32_t> vt((size_t) T);
+            vt[0] = next_tok;
+            for (int i = 0; i < k; ++i) vt[(size_t) (i + 1)] = dr[(size_t) i];
+            std::vector<float> v_embed((size_t) w_.n_embd * T);
+            if (!w_.embedder.embed(vt.data(), T, v_embed.data())) {
+                return fail_decode(GenerateErrorCode::DecodeFailed, "embedding failed");
+            }
+            std::vector<float> v_logits, v_hidden;
+            ggml_tensor * logits_t = nullptr;
+            const auto tvf0 = std::chrono::steady_clock::now();
+            if (!nemochonk_graph_forward_ex(backend_, expert_backend_, sched_, w_, cache_,
+                                            pos, T, v_embed.data(), true, true, true,
+                                            v_logits, v_hidden, !mtp_debug, &logits_t)) {
+                return fail_decode(GenerateErrorCode::DecodeFailed, luce_last_error());
+            }
+            verify_s += seconds_since(tvf0);
+            const auto tacc0 = std::chrono::steady_clock::now();
+
+            if (mtp_debug && debug_rounds < 6) {
+                std::fprintf(stderr, "[mtp-debug] round=%d pos=%d seed=%d drafts=[%d,%d,%d] T=%d\n",
+                             debug_rounds, pos, next_tok,
+                             k > 0 ? dr[0] : -1, k > 1 ? dr[1] : -1, k > 2 ? dr[2] : -1, T);
+                for (int rr = 0; rr <= k; ++rr) {
+                    const float * rowp = v_logits.data() + (size_t) rr * vocab;
+                    int am = 0; float av = rowp[0];
+                    for (int v = 1; v < vocab; ++v) if (rowp[(size_t) v] > av) { av = rowp[(size_t) v]; am = v; }
+                    std::fprintf(stderr, "[mtp-debug]   row=%d argmax=%d val=%.3f\n", rr, am, av);
+                }
+                ++debug_rounds;
+            }
+
+            // Target samples row by row; emit while they match the drafts.
+            int j = -1;
+            int32_t final_tok = -1;
+            int acc_this = 0;
+            bool broke_early = false;
+            std::vector<float> lazy_row;
+            const float * last_row_ptr = nullptr;
+            auto fetch_row = [&](int r) -> const float * {
+                if (logits_t) {
+                    lazy_row.resize((size_t) vocab);
+                    ggml_backend_tensor_get(logits_t, lazy_row.data(),
+                        (size_t) r * (size_t) vocab * sizeof(float),
+                        (size_t) vocab * sizeof(float));
+                    return lazy_row.data();
+                }
+                return v_logits.data() + (size_t) r * vocab;
+            };
+            for (int i = 0; i < k; ++i) {
+                const float * row = fetch_row(i);
+                last_row_ptr = row;
+                const auto ts0 = std::chrono::steady_clock::now();
+                int32_t s = sample_logits(row, vocab, sampler_, result.tokens, sampler_rng_);
+                s = budget.apply(s).token;
+                if (prof) sample_ms += seconds_since(ts0) * 1e3;
+                if (mtp_debug && debug_rounds <= 6) {
+                    std::fprintf(stderr, "[mtp-debug]   i=%d draft=%d sample=%d\n",
+                                 i, dr[(size_t) i], s);
+                }
+                if (s == dr[(size_t) i]) {
+                    final_tok = s;
+                    j = i;
+                    ++acc_this;
+                    const bool c = emit_commit(s);
+                    if (cancelled) return fail_decode(GenerateErrorCode::Cancelled, "cancelled during decode");
+                    if (!c) { cont = false; broke_early = true; break; }
+                    continue;
+                }
+                final_tok = s;
+                j = i;
+                const bool c = emit_commit(s);
+                if (cancelled) return fail_decode(GenerateErrorCode::Cancelled, "cancelled during decode");
+                cont = c;
+                broke_early = true;
+                break;
+            }
+            if (!broke_early) {
+                const float * row = fetch_row(k);
+                last_row_ptr = row;
+                const auto ts0 = std::chrono::steady_clock::now();
+                int32_t s = sample_logits(row, vocab, sampler_, result.tokens, sampler_rng_);
+                s = budget.apply(s).token;
+                if (prof) sample_ms += seconds_since(ts0) * 1e3;
+                final_tok = s;
+                j = k;
+                const bool c = emit_commit(s);
+                if (cancelled) return fail_decode(GenerateErrorCode::Cancelled, "cancelled during decode");
+                cont = c;
+            }
+            accepted_total += acc_this;
+            accept_s += seconds_since(tacc0);
+
+            // Keep only the accepted prefix of the verify batch's recurrent state.
+            const auto troll0 = std::chrono::steady_clock::now();
+            const int retained = j + 1;
+            if (!mtp_rollback(T, retained)) {
+                return fail_decode(GenerateErrorCode::DecodeFailed, "MTP verify rollback failed");
+            }
+            rollback_s += seconds_since(troll0);
+            // Catch the MTP draft cache up with the target hidden rows of the retained tokens.
+            const auto tcatch0 = std::chrono::steady_clock::now();
+            std::vector<int32_t> ct(vt.begin(), vt.begin() + retained);
+            std::vector<float> c_embed((size_t) w_.n_embd * retained);
+            if (!w_.embedder.embed(ct.data(), retained, c_embed.data())) {
+                return fail_decode(GenerateErrorCode::DecodeFailed, "embedding failed");
+            }
+            std::vector<float> c_hidden((size_t) w_.n_embd * retained);
+            std::memcpy(c_hidden.data(), pending_h_.data(), sizeof(float) * (size_t) w_.n_embd);
+            for (int r = 1; r < retained; ++r) {
+                std::memcpy(c_hidden.data() + (size_t) r * w_.n_embd,
+                            v_hidden.data() + (size_t) (r - 1) * w_.n_embd,
+                            sizeof(float) * (size_t) w_.n_embd);
+            }
+            const bool catch_ok = nemochonk_mtp_kv_update(
+                backend_, expert_backend_, kv_sched_, w_, cache_, pos, retained,
+                c_embed.data(), c_hidden.data());
+            catchup_s += seconds_since(tcatch0);
+
+            cache_.cur_pos = pos + retained;
+            last_logits_.assign(last_row_ptr, last_row_ptr + vocab);
+            pending_h_.assign(v_hidden.begin() + (size_t) j * w_.n_embd,
+                              v_hidden.begin() + (size_t) (j + 1) * w_.n_embd);
+            last_tok_ = vt[(size_t) j];
+            drafts_total += k;
+            ++spec_steps;
+            if (!catch_ok) {
+                std::fprintf(stderr, "[nemochonk-mtp] KV catch-up failed after verify; disabling MTP\n");
+                mtp_spec_ok_ = false;
+                break;
+            }
+            next_tok = final_tok;
+            pos = cache_.cur_pos;
+        }
+    }
+
+    if (cancelled) return fail_decode(GenerateErrorCode::Cancelled, "cancelled during decode");
+
+    // Autoregressive tail: process the already-emitted `next_tok`, then continue one token at a time.
+    if (cont) {
         if (cache_.cur_pos >= cache_.max_ctx) {
-            result.decode_s = seconds_since(t_decode_begin);
-            result.fail(GenerateErrorCode::ContextOverflow, "context full during decode");
-            return false;
+            return fail_decode(GenerateErrorCode::ContextOverflow, "context full during decode");
         }
         const auto t_e0 = std::chrono::steady_clock::now();
-        if (!w_.embedder.embed(&tok, 1, embed_buf.data())) {
-            result.decode_s = seconds_since(t_decode_begin);
-            result.fail(GenerateErrorCode::DecodeFailed, "embedding failed");
-            return false;
+        if (!w_.embedder.embed(&next_tok, 1, embed_buf.data())) {
+            return fail_decode(GenerateErrorCode::DecodeFailed, "embedding failed");
         }
         if (prof) embed_ms += seconds_since(t_e0) * 1e3;
         if (!forward_embed(embed_buf.data(), 1, cache_.cur_pos, last_logits_)) {
-            result.decode_s = seconds_since(t_decode_begin);
-            result.fail(GenerateErrorCode::DecodeFailed, luce_last_error());
-            return false;
+            return fail_decode(GenerateErrorCode::DecodeFailed, luce_last_error());
         }
-        last_tok_ = tok;
+        last_tok_ = next_tok;
         ++forward_calls;
         cache_.cur_pos++;
+
+        while ((int) result.tokens.size() < req.n_gen) {
+            const auto t_s = std::chrono::steady_clock::now();
+            int32_t t = sample_logits(last_logits_.data(), vocab, sampler_,
+                                      result.tokens, sampler_rng_);
+            t = budget.apply(t).token;
+            if (prof) sample_ms += seconds_since(t_s) * 1e3;
+            const bool c = emit_commit(t);
+            if (cancelled) return fail_decode(GenerateErrorCode::Cancelled, "cancelled during decode");
+            if (!c) break;
+            if (cache_.cur_pos >= cache_.max_ctx) {
+                return fail_decode(GenerateErrorCode::ContextOverflow, "context full during decode");
+            }
+            const auto t_e = std::chrono::steady_clock::now();
+            if (!w_.embedder.embed(&t, 1, embed_buf.data())) {
+                return fail_decode(GenerateErrorCode::DecodeFailed, "embedding failed");
+            }
+            if (prof) embed_ms += seconds_since(t_e) * 1e3;
+            if (!forward_embed(embed_buf.data(), 1, cache_.cur_pos, last_logits_)) {
+                return fail_decode(GenerateErrorCode::DecodeFailed, luce_last_error());
+            }
+            last_tok_ = t;
+            ++forward_calls;
+            cache_.cur_pos++;
+        }
     }
+
     result.decode_s = seconds_since(t_decode_begin);
+    result.spec_decode_ran = drafts_total > 0;
+    result.accept_rate = drafts_total > 0 ? (float) accepted_total / (float) drafts_total : 0.0f;
+    if (drafts_total > 0) {
+        const double decoded = (double) result.tokens.size();
+        std::fprintf(stderr,
+            "[nemochonk-mtp] depth=%d drafts=%lld accepted=%lld rate=%.3f tokens_per_step=%.3f "
+            "draft_ms=%.2f verify_ms=%.2f accept_ms=%.2f rollback_ms=%.2f catchup_ms=%.2f decode=%.2f tok/s\n",
+            mtp_depth_, drafts_total, accepted_total,
+            (double) accepted_total / (double) drafts_total,
+            spec_steps > 0 ? decoded / (double) spec_steps : 0.0,
+            spec_steps > 0 ? 1e3 * draft_s / (double) drafts_total : 0.0,
+            spec_steps > 0 ? 1e3 * verify_s / (double) spec_steps : 0.0,
+            spec_steps > 0 ? 1e3 * accept_s / (double) spec_steps : 0.0,
+            spec_steps > 0 ? 1e3 * rollback_s / (double) spec_steps : 0.0,
+            spec_steps > 0 ? 1e3 * catchup_s / (double) spec_steps : 0.0,
+            result.decode_s > 0.0 ? decoded / result.decode_s : 0.0);
+    }
     if (prof && forward_calls > 0) {
         std::fprintf(stderr,
             "[nemochonk-profile] decode steps=%d wall=%.2fms/step sample=%.3fms/step embed=%.3fms/step\n",
@@ -383,6 +784,9 @@ GenerateResult NemochonkBackend::generate_impl(const GenerateRequest & req,
 
     cache_.cur_pos = 0;
     reset_recurrent_state();
+    pending_h_.clear();
+    mtp_spec_ok_ = w_.mtp.present && cache_.mtp_k && cache_.verify_rollback_ok && mtp_depth_ > 0;
+    if (mtp_spec_ok_) pending_h_.assign((size_t) w_.n_embd, 0.0f);
     const auto t_pre0 = std::chrono::steady_clock::now();
     if (!prefill_range(req.prompt, 0, (int) req.prompt.size(), req.restore_points, out_io,
                        images ? -1 : req.snap_slot, images ? -1 : req.snap_pos, images)) {
@@ -464,6 +868,9 @@ GenerateResult NemochonkBackend::restore_and_generate_impl(int slot,
     if (!restore_nemochonk_snapshot(cache_, snap)) {
         return cold_fallback("snapshot does not match live cache");
     }
+    // The MTP draft cache and pending hidden row are not part of snapshots.
+    mtp_spec_ok_ = false;
+    pending_h_.clear();
     cache_.cur_pos = snap.cur_pos;
     last_logits_.clear();
     if (have_logits) last_logits_ = snap.logits;
@@ -606,6 +1013,7 @@ bool NemochonkBackend::handle_compress(const std::string & line, const DaemonIO 
 void NemochonkBackend::free_drafter() {}
 
 void NemochonkBackend::shutdown() {
+    batch_engine_.reset();
     vision_.reset();  // its projector buffer lives on vision_backend_
     if (vision_backend_owned_ && vision_backend_) {
         ggml_backend_free(vision_backend_);
@@ -620,6 +1028,14 @@ void NemochonkBackend::shutdown() {
     if (sched_) {
         ggml_backend_sched_free(sched_);
         sched_ = nullptr;
+    }
+    if (draft_sched_) {
+        ggml_backend_sched_free(draft_sched_);
+        draft_sched_ = nullptr;
+    }
+    if (kv_sched_) {
+        ggml_backend_sched_free(kv_sched_);
+        kv_sched_ = nullptr;
     }
     free_snapshot_backend(snap_backend_, backend_);
     snap_backend_ = nullptr;

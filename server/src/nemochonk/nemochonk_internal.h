@@ -75,6 +75,10 @@ struct NemoChonkLayer {
     ggml_tensor * indexer_q_norm   = nullptr;  // [3072]
     ggml_tensor * indexer_q_norm_b = nullptr;  // [3072]
 
+    // Fused GDN projection weight (q,k,v,wg,alpha,beta row-stacked Q4_K) and row counts.
+    ggml_tensor * fused_gdn = nullptr;
+    int gdn_rows[6] = {0, 0, 0, 0, 0, 0};
+
     // FFN common (present when ffn_kind != None).
     ggml_tensor * ffn_norm     = nullptr;
     ggml_tensor * hc_ffn_read  = nullptr;
@@ -98,6 +102,25 @@ struct NemoChonkLayer {
     bool expert_on_target = false;             // routed expert stacks live on the target device
     ggml_tensor * ffn_up_shexp     = nullptr;  // [n_embd, 4096]
     ggml_tensor * ffn_down_shexp   = nullptr;  // [4096, n_embd]
+};
+
+// Cap for the MTP draft layer's own attention/indexer caches. Drafts are only
+// proposals verified by the target, so a request past this position simply
+// stops speculating; keeping the cache small keeps it off the placement budget.
+constexpr int NEMOCHONK_MTP_CACHE_TOKENS = 65536;
+constexpr int NEMOCHONK_MTP_MAX_DEPTH = 3;
+constexpr int NEMOCHONK_MTP_MAX_VERIFY = NEMOCHONK_MTP_MAX_DEPTH + 1;
+
+struct NemoChonkMtpWeights {
+    bool present = false;
+    ggml_tensor * eh_proj          = nullptr;  // [2*n_embd, n_embd]
+    ggml_tensor * enorm            = nullptr;  // [n_embd]
+    ggml_tensor * hnorm            = nullptr;  // [n_embd]
+    ggml_tensor * shared_head_norm = nullptr;  // [n_embd]
+    ggml_tensor * draft_output     = nullptr;  // optional low-precision output copy for MTP drafts
+
+    // MTP layer weights: dense attention + MoE, without hyper-connections.
+    NemoChonkLayer layer;
 };
 
 struct NemoChonkWeights {
@@ -168,6 +191,9 @@ struct NemoChonkWeights {
     int32_t img_end_id = -1;    // [IMG_END] (13)
 
     bool expert_split = false;
+    ggml_context * fused_ctx = nullptr;
+
+    NemoChonkMtpWeights mtp;
 };
 
 }  // namespace luce::common

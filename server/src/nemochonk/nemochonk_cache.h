@@ -4,6 +4,7 @@
 #include "nemochonk_internal.h"
 
 #include <cstdint>
+#include <unordered_map>
 #include <vector>
 
 namespace luce::common {
@@ -27,6 +28,48 @@ struct NemochonkCache {
     std::vector<ggml_tensor *> indexer_k;   // attn: F16 [128, max_ctx_pad]
     std::vector<ggml_tensor *> state;       // recr: F32 [128, 128, 24]
     std::vector<ggml_tensor *> conv;        // recr: F32 [3, 16896]
+
+    // MTP draft layer attention cache (own positions, capped).
+    ggml_tensor * mtp_k = nullptr;          // F16 [256, mtp_max_ctx_pad, 1]
+    ggml_tensor * mtp_v = nullptr;          // F16 [256, mtp_max_ctx_pad, 1]
+    ggml_tensor * mtp_indexer_k = nullptr;  // F16 [128, mtp_max_ctx_pad]
+    int mtp_max_ctx = 0;
+    int mtp_max_ctx_pad = 0;
+
+    // Speculative verify rollback workspace (allocated with the MTP cache):
+    // GDN replay logs, per-token conv windows, and the mapped-verify slot id.
+    ggml_tensor * spec_slot0 = nullptr;
+    std::vector<ggml_tensor *> spec_log;   // recr layers: F32 1D
+    std::vector<ggml_tensor *> spec_conv;  // recr layers: F32 [3, channels, MAX_VERIFY]
+    std::vector<std::vector<ggml_tensor *>> spec_conv_rows;  // per layer per-token views
+    bool verify_rollback_ok = false;
+
+    // Persistent metadata arenas for decode/verify/draft graphs so rebuilt
+    // graphs keep identical tensor addresses (enables GPU graph capture/replay).
+    struct StableCtx {
+        int kind = 0;
+        int a = 0;
+        int b = 0;
+        ggml_context * ctx = nullptr;
+        ggml_cgraph * gf = nullptr;
+        ggml_tensor * in_all = nullptr;
+        ggml_tensor * in_embed = nullptr;
+        ggml_tensor * in_hidden = nullptr;
+        ggml_tensor * in_mask = nullptr;
+        ggml_tensor * in_pos = nullptr;
+        ggml_tensor * out_logits = nullptr;
+        ggml_tensor * out_hidden = nullptr;
+        ggml_tensor * out_best = nullptr;
+        ggml_tensor * out_pack = nullptr;
+        std::vector<ggml_tensor *> expert_nodes;
+        void * gallocr = nullptr;
+        bool direct = false;
+        bool sched_ready = false;
+        int verify_mode = 0;
+    };
+    std::vector<StableCtx> stable_ctxs;
+    // Which graph a scheduler is currently allocated for (to reuse allocations).
+    std::unordered_map<const void *, const void *> sched_current;
 };
 
 struct NemochonkSnapshot {
