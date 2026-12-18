@@ -97,7 +97,9 @@ BatchEngine::AdmitResult NemochonkBatchEngine::admit_bounded(
 
 BatchEngine::AdmitResult NemochonkBatchEngine::admit_images(
         uint64_t request_id, const std::vector<int32_t> & prompt,
-        const SamplerCfg & sampler, const ImagePromptHandle & images) {
+        const SamplerCfg & sampler, const ImagePromptHandle & images,
+        const PrefixStorePlan * prefix) {
+    (void) prefix;
     return admit_impl(request_id, prompt, sampler, images, true);
 }
 

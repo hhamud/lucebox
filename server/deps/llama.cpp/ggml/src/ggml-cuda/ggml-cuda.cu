@@ -3,6 +3,7 @@
 #include "ggml-backend-impl.h"
 
 #include "ggml-cuda/common.cuh"
+#include "ggml-cuda/ds4-env.cuh"
 #include "ggml-cuda/uma-budget.h"
 #include "ggml-cuda/glue-q8-memo.cuh"
 #include "ggml-cuda/vision-bias.cuh"
@@ -1371,6 +1372,16 @@ extern "C" bool ggml_backend_cuda_buffer_is_managed(ggml_backend_buffer_t buffer
     return ((ggml_backend_cuda_buffer_context *) buffer->context)->is_managed;
 }
 
+bool ggml_backend_cuda_buffer_inspect(ggml_backend_buffer_t buffer, int * device_out, bool * is_managed_out) {
+    if (buffer == nullptr || !ggml_backend_buffer_is_cuda(buffer)) {
+        return false;
+    }
+    const auto * ctx = (const ggml_backend_cuda_buffer_context *) buffer->context;
+    if (device_out) *device_out = ctx->device;
+    if (is_managed_out) *is_managed_out = ctx->is_managed;
+    return true;
+}
+
 static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
@@ -1959,6 +1970,10 @@ static const char * ggml_backend_cuda_split_buffer_type_get_name(ggml_backend_bu
 
 static bool ggml_backend_buft_is_cuda_split(ggml_backend_buffer_type_t buft) {
     return buft->iface.get_name == ggml_backend_cuda_split_buffer_type_get_name;
+}
+
+bool ggml_backend_buffer_is_cuda_split(ggml_backend_buffer_t buffer) {
+    return buffer != nullptr && buffer->buft != nullptr && ggml_backend_buft_is_cuda_split(buffer->buft);
 }
 
 static ggml_backend_buffer_t ggml_backend_cuda_split_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
@@ -3287,7 +3302,8 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor) {
 
     bool use_mul_mat_vec_f =
         (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16) &&
-        src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32;
+        src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+        ggml_prec(dst->op_params[0]) == GGML_PREC_DEFAULT;
 
     const int cc      = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     use_mul_mat_vec_f = use_mul_mat_vec_f && ggml_cuda_should_use_mmvf(src0->type, cc, src0->ne, src0->nb, is_mul_mat_id ? src1->ne[2] : src1->ne[1]);
@@ -4175,12 +4191,34 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
                     ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst);
                     return;
                 }
-            } else {
-                if (ne2 <= MMVF_MAX_BATCH_SIZE && GGML_CUDA_CC_IS_AMD(cc)) {
-                    log_dispatch("mmvf");
-                    ggml_cuda_mul_mat_vec_f(ctx, src0, src1, ids, dst);
-                    return;
+            }
+        }
+        if (!ggml_is_quantized(src0->type) && GGML_CUDA_CC_IS_AMD(cc)) {
+            const size_t ts0 = ggml_type_size(src0->type);
+            const size_t ts1 = ggml_type_size(src1->type);
+            const bool mmvf_even_ok = (ne00 % 2 == 0) &&
+                ((nb01 / ts0) % 2 == 0) && ((nb12 / ts1) % 2 == 0);
+            if (mmvf_even_ok && ne2 <= MMVF_MAX_BATCH_SIZE) {
+                log_dispatch("mmvf");
+                ggml_cuda_mul_mat_vec_f(ctx, src0, src1, ids, dst);
+                return;
+            }
+            if (mmvf_even_ok && ggml_cuda_mmvq_batch_invariant_enabled && ne2 > MMVF_MAX_BATCH_SIZE && ne12 == ne2) {
+                log_dispatch("mmvf_chunked");
+                for (int64_t off = 0; off < ne2; off += MMVF_MAX_BATCH_SIZE) {
+                    const int64_t chunk = std::min<int64_t>(MMVF_MAX_BATCH_SIZE, ne2 - off);
+                    ggml_tensor src1_part = *src1;
+                    src1_part.ne[2] = chunk;
+                    src1_part.data  = (char *) src1->data + (size_t) off * src1->nb[2];
+                    ggml_tensor ids_part  = *ids;
+                    ids_part.ne[1]  = chunk;
+                    ids_part.data   = (char *) ids->data + (size_t) off * ids->nb[1];
+                    ggml_tensor dst_part  = *dst;
+                    dst_part.ne[2]  = chunk;
+                    dst_part.data   = (char *) dst->data + (size_t) off * dst->nb[2];
+                    ggml_cuda_mul_mat_vec_f(ctx, src0, &src1_part, &ids_part, &dst_part);
                 }
+                return;
             }
         }
 
@@ -5488,9 +5526,10 @@ struct ggml_cuda_pending_peer_copy_batch {
 };
 
 // A peer copy variable's setting: -1 when unset or empty (the default: on for
-// qwen4exp graphs, off for others), 0 for "0" (off for every graph), else 1.
+// qwen4exp graphs, off for others), 0 for off values ("0", "false", "no",
+// "off", case-insensitive; off for every graph), else 1.
 static int ggml_cuda_peer_copy_setting(const char * value) {
-    return value && *value ? strcmp(value, "0") != 0 : -1;
+    return value && *value ? (ds4_env_value_enabled(value) ? 1 : 0) : -1;
 }
 
 static bool ggml_cuda_peer_copy_kernel_enabled() {
@@ -9420,11 +9459,15 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
             return ar == br && a->view_offs == b->view_offs;
         };
         // The xn*gate MUL is fused by hc_gate_mix, which reads xn through the bf16 cache.
+        // Mirror hc_gate_mix's quantized w_up precondition (line 9162) so F32 w_up graphs do not mark xn bf16-only
+        // when hc_gate_mix will decline and leave unfused GGML_OP_MUL reading bf16 bytes as F32.
         auto is_hc_mix_mul = [&](int n, const ggml_tensor * xn) {
             for (int s = n - 1; s >= 0 && s >= n - 24; --s) {
                 ggml_cuda_hc_mix_args ma;
                 const int cnt = ggml_cuda_hc_mix_closed(cgraph, s, ma);
-                if (cnt <= 0 || s + cnt - 1 < n || !ma.xn) continue;
+                if (cnt <= 0 || s + cnt - 1 < n || !ma.xn || s < 1 || ma.hc != 4) continue;
+                const ggml_tensor * wup = cgraph->nodes[s - 1];
+                if (wup->op != GGML_OP_MUL_MAT || ma.gate != wup || !ggml_is_quantized(wup->src[0]->type)) continue;
                 if (same_channel(ma.xn, xn)) return true;
             }
             return false;

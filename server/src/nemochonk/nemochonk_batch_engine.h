@@ -46,7 +46,8 @@ public:
     AdmitResult admit_images(uint64_t request_id,
                              const std::vector<int32_t> & prompt,
                              const SamplerCfg & sampler,
-                             const ImagePromptHandle & images) override;
+                             const ImagePromptHandle & images,
+                             const PrefixStorePlan * prefix = nullptr) override;
 
     StepPlanLimits step_plan_limits(int decode_rows) const override;
     StepResult step(const StepPlan & plan) override;

@@ -35,6 +35,7 @@
 #include "json_schema_grammar.h"
 #include "pin_friendly_prompt.h"
 #include "common/kv_rotation.h"
+#include "common/lora.h"
 #include "common/sha1.h"
 #include "pflash/pflash_drafter.h"
 #include "pflash/pflash_selection.h"
@@ -1117,6 +1118,39 @@ static size_t json_array_size(const json & value) {
     return value.is_array() ? value.size() : 0;
 }
 
+int resolve_max_output_tokens_ceiling(
+        int default_max_tokens, int complex_problem_max_tokens,
+        int max_ctx, bool cli_set_default_max_tokens) {
+    int ceiling = default_max_tokens;
+    if (!cli_set_default_max_tokens && complex_problem_max_tokens > ceiling) {
+        ceiling = complex_problem_max_tokens;
+    }
+    if (max_ctx > 0 && ceiling > max_ctx) {
+        ceiling = max_ctx;
+    }
+    return ceiling;
+}
+
+void resolve_request_max_output(
+        const json & body, const ServerConfig & config, ParsedRequest & req) {
+    // Accept the output-token names used by each supported API dialect.
+    // Default when the client omits all three: --default-max-tokens, so
+    // thinking-budget requests that omit max_tokens keep headroom for the
+    // visible reply after thinking.
+    req.max_output = resolve_max_output_tokens(body, config.default_max_tokens);
+    req.max_output_from_client = resolve_max_output_tokens(body, 0) > 0;
+    // Spec §4.4: clamp request max_tokens to the server's combined ceiling
+    // (card complex_problem_max_tokens when higher than default_max_tokens,
+    // explicit --default-max-tokens cap, bounded by max_ctx).
+    const int ceiling = config.effective_max_output_ceiling();
+    if (req.max_output > ceiling) {
+        std::fprintf(stderr,
+            "[server] max_tokens=%d clamped to max_output_tokens_ceiling=%d\n",
+            req.max_output, ceiling);
+        req.max_output = ceiling;
+    }
+}
+
 int resolve_max_output_tokens(const json & body, int default_max_tokens) {
     // OpenAI-compatible clients (e.g. PocketPal's "Unlimited") send
     // max_completion_tokens: -1 to mean "no explicit limit"; 0 is also
@@ -1250,17 +1284,18 @@ static const json * find_tool_function(const json & tools,
                                        const std::string & name) {
     if (!tools.is_array() || name.empty()) return nullptr;
     for (const auto & tool : tools) {
-        if (!tool.contains("function") || !tool["function"].is_object()) {
-            continue;
-        }
-        const json & fn = tool["function"];
-        if (fn.value("name", "") == name) return &fn;
+        const json * fn = tool_function_object(tool);
+        if (fn && tool_json_string(*fn, "name") == name) return fn;
     }
     return nullptr;
 }
 
 static std::string first_tool_parameter_name(const json & function_def) {
-    const auto & params = function_def.value("parameters", json::object());
+    json params = json::object();
+    if (function_def.is_object()) {
+        const auto it = function_def.find("parameters");
+        if (it != function_def.end() && it->is_object()) params = *it;
+    }
     if (params.contains("required") && params["required"].is_array()) {
         for (const auto & name : params["required"]) {
             if (name.is_string()) return name.get<std::string>();
@@ -1274,6 +1309,21 @@ static std::string first_tool_parameter_name(const json & function_def) {
     return "";
 }
 
+// The unique tool in `tools` whose function name is a non-empty string,
+// ignoring null/malformed entries. Returns nullptr when zero or >1 valid
+// tools exist.
+static const json * named_singleton_function(const json & tools) {
+    if (!tools.is_array()) return nullptr;
+    const json * only = nullptr;
+    for (const auto & tool : tools) {
+        const json * fn = tool_function_object(tool);
+        if (!fn || tool_json_string(*fn, "name").empty()) continue;
+        if (only) return nullptr;
+        only = fn;
+    }
+    return only;
+}
+
 static const json * select_stall_recovery_function(const json & tools,
                                                    const json & tool_choice) {
     if (!tools.is_array() || tools.empty()) return nullptr;
@@ -1281,35 +1331,29 @@ static const json * select_stall_recovery_function(const json & tools,
     if (tool_choice.is_object() && tool_choice.contains("function") &&
         tool_choice["function"].is_object()) {
         const std::string forced_name =
-            tool_choice["function"].value("name", "");
+            tool_json_string(tool_choice["function"], "name");
         // If the request forced a concrete function, recovery must honor it;
         // falling back to terminal here would synthesize invalid tool XML.
         return find_tool_function(tools, forced_name);
     }
 
-    if (tool_choice.is_string() && tool_choice.get<std::string>() == "required" &&
-        tools.size() == 1 && tools[0].contains("function") &&
-        tools[0]["function"].is_object()) {
-        return &tools[0]["function"];
+    if (tool_choice.is_string() && tool_choice.get<std::string>() == "required") {
+        if (const json * only = named_singleton_function(tools)) return only;
     }
 
     if (const json * terminal = find_tool_function(tools, "terminal")) {
         return terminal;
     }
-    if (tools.size() == 1 && tools[0].contains("function") &&
-        tools[0]["function"].is_object()) {
-        return &tools[0]["function"];
-    }
-    return nullptr;
+    return named_singleton_function(tools);
 }
 
-static std::string build_stall_tool_prefix(const json & tools,
-                                           const json & tool_choice) {
+std::string build_stall_tool_prefix(const json & tools,
+                                    const json & tool_choice) {
     const json * function_def =
         select_stall_recovery_function(tools, tool_choice);
     if (!function_def) return "\n<function=";
 
-    const std::string name = function_def->value("name", "");
+    const std::string name = tool_json_string(*function_def, "name");
     if (name.empty()) return "\n<function=";
 
     std::string prefix = "\n<function=" + name + ">\n";
@@ -1452,6 +1496,13 @@ json build_props_body(const ServerConfig & config,
             // string when no draft model is loaded.
             {"target_device",   config.target_device},
             {"draft_device",    config.draft_device.empty() ? json(nullptr) : json(config.draft_device)},
+            {"loras", [&]() {
+                json arr = json::array();
+                for (const LoraAdapterSpec & spec : config.loras) {
+                    arr.push_back({{"path", spec.path}, {"scale", spec.scale}});
+                }
+                return arr;
+            }()},
         }},
         {"reasoning", {
             {"supported",         reasoning_supported},
@@ -1544,9 +1595,12 @@ json build_props_body(const ServerConfig & config,
         // the daemon is alive by construction.
         {"daemon", {{"alive", true}}},
         {"kvflash", {
-            {"enabled",     config.kvflash_enabled},
-            {"pool_tokens", config.kvflash_pool_tokens},
-            {"mode",        config.kvflash_recall_mode},
+            {"enabled",         config.kvflash_enabled},
+            {"pool_tokens",     config.kvflash_pool_tokens},
+            {"per_slot_tokens", config.kvflash_per_slot_tokens},
+            {"mode",            config.kvflash_recall_mode},
+            {"think_rewind",    config.kvflash_think_rewind},
+            {"scorer_gpu",      config.kvflash_scorer_gpu},
         }},
         {"api", {{"endpoints", kApiEndpoints}}},
         // Capability flags surfaced for clients that don't want to crack
@@ -1689,6 +1743,33 @@ static std::array<uint8_t, 16> compute_disk_cache_salt(const ServerConfig & cfg)
     append_file_identity(buf, cfg.draft_path, /*content=*/false);
     if (!cfg.ple_path.empty()) {
         append_file_identity(buf, cfg.ple_path, /*content=*/true);
+    }
+    if (!cfg.loras.empty()) {
+        static constexpr char kLoraTag[] = "lora";
+        buf.insert(buf.end(), std::begin(kLoraTag), std::end(kLoraTag));
+        const bool have_pinned = (cfg.lora_digests.size() == cfg.loras.size());
+        for (size_t i = 0; i < cfg.loras.size(); ++i) {
+            const LoraAdapterSpec & spec = cfg.loras[i];
+            if (have_pinned) {
+                buf.insert(buf.end(),
+                           cfg.lora_digests[i].begin(), cfg.lora_digests[i].end());
+            } else {
+                uint8_t lora_digest[20] = {};
+                std::string sha_err;
+                if (luce::common::compute_lora_file_sha1(spec.path, lora_digest, sha_err)) {
+                    buf.insert(buf.end(), std::begin(lora_digest), std::end(lora_digest));
+                } else {
+                    append_file_identity(buf, spec.path, /*content=*/true);
+                }
+            }
+            const float norm_scale = (spec.scale == 0.0f) ? 0.0f : spec.scale;
+            uint32_t scale_bits = 0;
+            static_assert(sizeof(scale_bits) == sizeof(norm_scale));
+            std::memcpy(&scale_bits, &norm_scale, sizeof(scale_bits));
+            buf.insert(buf.end(),
+                       reinterpret_cast<const uint8_t *>(&scale_bits),
+                       reinterpret_cast<const uint8_t *>(&scale_bits) + sizeof(scale_bits));
+        }
     }
 
     uint8_t digest[20];
@@ -1998,7 +2079,8 @@ HttpServer::HttpServer(luce::engine::LuceEngine & engine,
         // they leave the RAM store and at shutdown, read on a RAM miss, so neither a restart nor an eviction turns a
         // shortened conversation cold. Their identity is the disk cache's (model, template, context) and the paging
         // rules' version; the directory starts with a dot, so the KV cache's scan skips it.
-        if (!disk_cache_.disabled()) {
+        if (!disk_cache_.disabled() &&
+            config_.disk_cache_policy.mode != DiskPrefixCacheMode::Off) {
             std::string identity;
             for (uint8_t b : compute_disk_cache_salt(config_)) {
                 char hex_byte[3];
@@ -3010,7 +3092,7 @@ json pflash_passthrough_body(
         const std::string & upstream_model, int effective_max_output) {
     json body = req.raw_body;
     body["model"] = upstream_model;
-    if (effective_max_output > 0 && effective_max_output < req.max_output) {
+    if (effective_max_output > 0) {
         body["max_tokens"] = effective_max_output;
         body.erase("max_completion_tokens");
         body.erase("max_output_tokens");
@@ -3060,7 +3142,7 @@ bool HttpServer::attach_output_constraint(SocketHandle fd, ParsedRequest & req) 
     }
 
     const bool tools_off = tool_checks::tool_choice_is_none(req.tool_choice);
-    const bool has_tools = req.tools.is_array() && !req.tools.empty() && !tools_off;
+    const bool has_tools = has_declared_tool(req.tools) && !tools_off;
     const bool must_call = has_tools && http_detail::tool_choice_requires_call(req.tool_choice);
 
     if (has_custom && must_call) {
@@ -3124,23 +3206,15 @@ bool HttpServer::parse_common_request_fields(
         return false;
     }
 
-    // Accept the output-token names used by each supported API dialect.
-    // Default when the client omits all three: --default-max-tokens, so
-    // thinking-budget requests that omit max_tokens keep headroom for the
-    // visible reply after thinking.
-    req.max_output =
-        resolve_max_output_tokens(body, config_.default_max_tokens);
-    req.max_output_from_client = resolve_max_output_tokens(body, 0) > 0;
-    // Spec §4.4: clamp request max_tokens to --default-max-tokens.
-    if (req.max_output > config_.default_max_tokens) {
-        std::fprintf(stderr,
-            "[server] max_tokens=%d clamped to default_max_tokens=%d\n",
-            req.max_output, config_.default_max_tokens);
-        req.max_output = config_.default_max_tokens;
-    }
+    resolve_request_max_output(body, config_, req);
 
     req.sampler = parse_request_sampler(body, config_.sampler_defaults);
-    if (body.contains("tools")) req.tools = body["tools"];
+    if (body.contains("tools")) {
+        req.tools = sanitize_tool_definitions(body["tools"]);
+    }
+    if (!req.ordered_tools.is_null()) {
+        req.ordered_tools = sanitize_tool_definitions(req.ordered_tools);
+    }
     // Tool choice constraint for hint generation.
     if (body.contains("tool_choice")) req.tool_choice = body["tool_choice"];
 
@@ -3256,6 +3330,7 @@ void apply_request_reasoning(
     int request_reply_budget = -1;
     int effort_phase1_cap = -1;
     bool effort_set = false;
+    bool effort_is_complex = false;
     bool client_chose_thinking = false;
     std::string normalized_effort;
 
@@ -3270,6 +3345,7 @@ void apply_request_reasoning(
         if (effort == "none" || (effort == "off" && codec && codec->off_disables_thinking())) {
             enable_thinking = false;
             normalized_effort.clear();
+            effort_is_complex = false;
             effort_set = true;
             return;
         }
@@ -3284,6 +3360,7 @@ void apply_request_reasoning(
         normalized_effort = codec ? codec->template_effort(tier) : tier;
 
         effort_phase1_cap = tier_value;
+        effort_is_complex = (tier == "x-high" || tier == "max");
         effort_set = true;
         enable_thinking = true;
         // Spec §4.2: reasoning effort activates the budget envelope.
@@ -3411,10 +3488,26 @@ void apply_request_reasoning(
                 request_budget_tokens, config.think_max_tokens);
         }
     } else if (req.thinking_opt_in && effort_set) {
-        // Spec §4.4: effective cap is min(tier value, max_tokens - reply
-        // reserve). Tier values can legitimately exceed default_max_tokens;
-        // clients that want the full tier budget must pass an explicit
-        // max_tokens. Otherwise we narrow silently to fit.
+        // Spec §4.4: when the client omitted max_tokens (leaving req.max_output
+        // at default_max_tokens) and selected a complex tier ("x-high"/"max")
+        // backed by a higher card ceiling (complex_problem_max_tokens), expand
+        // req.max_output up to tier + reply reserve (bounded by the ceiling) so
+        // the tier is not silently narrowed. Explicit client max_tokens and
+        // non-complex tiers (low/medium/high) are never raised.
+        if (!req.max_output_from_client &&
+            effort_is_complex &&
+            req.max_output == config.default_max_tokens &&
+            effort_phase1_cap > 0) {
+            const int64_t tier_needed =
+                (int64_t) effort_phase1_cap +
+                (int64_t) (std::max)(0, config.hard_limit_reply_budget);
+            const int ceiling = config.effective_max_output_ceiling();
+            const int target = (int) (std::min)(tier_needed, (int64_t) ceiling);
+            if (target > req.max_output) {
+                req.max_output = target;
+            }
+        }
+        // Effective cap is min(tier value, max_tokens - reply reserve).
         const int reply_reserve = luce::common::reply_reserve_within(
             config.hard_limit_reply_budget, req.max_output);
         const int max_output_phase1_room =
@@ -3584,8 +3677,7 @@ bool HttpServer::validate_request_context(
     req.routed = routed;
     const int prompt_tokens = (int) req.prompt_tokens.size();
     const bool pflash_will_run =
-        !req.images && !req.context_pruned && config_.pflash &&
-        drafter_tokenizer_ != nullptr &&
+        !req.images && !req.context_pruned && http_pflash_active() &&
         prompt_tokens >= config_.pflash_threshold;
     if (trims_reply(routed, req.max_output_from_client, pflash_will_run)) {
         const int fitted =
@@ -3647,6 +3739,13 @@ RoutingAdmission HttpServer::enqueue_request_and_wait(SocketHandle fd, ParsedReq
     job.req = std::move(req);
     job.report_admission = report_admission;
     job.waiting = waiting;
+    // A polite client that half-closes immediately after sending its request
+    // (`write + shutdown(SHUT_WR)`) is already ReadClosed on entry. Track
+    // whether the peer started Connected so a later Connected -> ReadClosed
+    // transition while no SSE prefill heartbeat is active cancels the job
+    // instead of leaking a zombie slot until generation completes.
+    bool saw_connected =
+        http_detail::inspect_peer_socket(fd) == http_detail::PeerSocketState::Connected;
     enqueue(&job);
 
     // The worker can spend minutes in prefill before its first token. Keep the
@@ -3663,10 +3762,24 @@ RoutingAdmission HttpServer::enqueue_request_and_wait(SocketHandle fd, ParsedReq
         const auto peer_state = http_detail::inspect_peer_socket(fd);
         if (peer_state == http_detail::PeerSocketState::Disconnected) {
             job.client_disconnected.store(true, std::memory_order_release);
+        } else if (peer_state == http_detail::PeerSocketState::Connected) {
+            saw_connected = true;
+            maybe_send_job_heartbeat(&job, /*peer_read_closed=*/false);
         } else {
-            maybe_send_job_heartbeat(
-                &job,
-                peer_state == http_detail::PeerSocketState::ReadClosed);
+            // PeerSocketState::ReadClosed: probe with 1s SSE heartbeats when a
+            // prefill stream is open; otherwise a Connected -> ReadClosed
+            // transition means the peer closed mid-flight (e.g. non-streaming
+            // timeout or queued request abort).
+            bool stream_ready = false;
+            {
+                std::lock_guard<std::mutex> wlock(job.write_mu);
+                stream_ready = job.stream_ready;
+            }
+            if (stream_ready) {
+                maybe_send_job_heartbeat(&job, /*peer_read_closed=*/true);
+            } else if (saw_connected && !job.req.stream) {
+                job.client_disconnected.store(true, std::memory_order_release);
+            }
         }
         lock.lock();
     }
@@ -3750,8 +3863,10 @@ bool HttpServer::handle_model_request(SocketHandle fd, ParsedRequest & req,
                 config_.image_input_enabled,
                 backend_.image_placeholder(),
                 backend_.image_part_separator()};
+            ImageInputLimits image_limits;
+            image_limits.image_count = config_.max_request_images;
             if (!prepare_request_images(req.messages, image_policy, normalized,
-                                        encoded_images, extraction_error)) {
+                                        encoded_images, extraction_error, image_limits)) {
                 send_error(fd, 400, extraction_error);
                 return true;
             }
@@ -4305,7 +4420,8 @@ bool HttpServer::inner_chat_completion(const json & request, RoutingAdmission * 
                                        const nlohmann::ordered_json * ordered_tools,
                                        const std::string & client,
                                        EngineLoad::Place * waiting,
-                                       InnerStreamSink * stream_sink) {
+                                       InnerStreamSink * stream_sink,
+                                       std::vector<std::string> * dropped_tool_names) {
     SocketHandle pair[2];
     if (!create_socket_pair(pair)) {
         status = 500;
@@ -4392,7 +4508,9 @@ bool HttpServer::inner_chat_completion(const json & request, RoutingAdmission * 
         parse_endpoint_request("/v1/chat/completions", inner.raw_body, inner, count_only);
         inner.client = client;
         auto dropped = std::make_shared<bool>(false);
+        auto dropped_names = std::make_shared<std::vector<std::string>>();
         inner.dropped_tool_call_out = dropped;
+        inner.dropped_tool_names_out = dropped_names;
         inner.finalized_tool_calls_out = finalized_calls;
         inner.finalized_tool_calls_set = finalized_calls_set;
         if (ordered_tools && ordered_tools->is_array() && inner.raw_body.contains("tools") &&
@@ -4405,6 +4523,7 @@ bool HttpServer::inner_chat_completion(const json & request, RoutingAdmission * 
         handle_model_request(pair[0], inner, false, admission ? &outcome : nullptr);
         dropped_here = *dropped;
         if (dropped_tool_call) *dropped_tool_call = dropped_here;
+        if (dropped_tool_names) *dropped_tool_names = *dropped_names;
     } catch (const std::exception & e) {
         send_error(pair[0], 500, e.what());
     }
@@ -4525,7 +4644,8 @@ bool HttpServer::serve_with_tool_checks(SocketHandle fd, ParsedRequest & req,
     // A pass that fails leaves the reply it would have replaced. A note pass
     // (the default) keeps no checkpoint or turn of its own.
     auto pass = [&](const json & body, json & response, bool * dropped = nullptr,
-                    bool note_pass = true) {
+                    bool note_pass = true,
+                    std::vector<std::string> * dropped_names_out = nullptr) {
         if (outer_disconnected.load(std::memory_order_acquire) ||
             http_detail::inspect_peer_socket(fd) == http_detail::PeerSocketState::Disconnected) {
             outer_disconnected.store(true, std::memory_order_release);
@@ -4534,13 +4654,16 @@ bool HttpServer::serve_with_tool_checks(SocketHandle fd, ParsedRequest & req,
         int status = 0;
         std::string raw;
         bool dropped_here = false;
+        std::vector<std::string> dropped_names_here;
         if (!inner_chat_completion(body, nullptr, status, raw, fd, &dropped_here,
                                    note_pass, &req.ordered_tools, req.client,
-                                   &waiting, stream ? &sink : nullptr) ||
+                                   &waiting, stream ? &sink : nullptr,
+                                   &dropped_names_here) ||
             status != 200) {
             return false;
         }
         if (dropped) *dropped = dropped_here;
+        if (dropped_names_out) *dropped_names_out = std::move(dropped_names_here);
         response = json::parse(raw, nullptr, false);
         if (response.is_discarded() || tc::reply_message(response) == nullptr) {
             return false;
@@ -4552,9 +4675,10 @@ bool HttpServer::serve_with_tool_checks(SocketHandle fd, ParsedRequest & req,
     int status = 0;
     std::string raw;
     bool dropped_call = false;
+    std::vector<std::string> dropped_names;
     if (!inner_chat_completion(request, admission, status, raw, fd, &dropped_call,
                                /*note_pass=*/false, &req.ordered_tools, req.client,
-                               &waiting, stream ? &sink : nullptr)) {
+                               &waiting, stream ? &sink : nullptr, &dropped_names)) {
         return true;
     }
     json response = json::parse(raw, nullptr, false);
@@ -4590,10 +4714,13 @@ bool HttpServer::serve_with_tool_checks(SocketHandle fd, ParsedRequest & req,
     while (draws < tc::kEmptyRedraws && !dropped_call && tc::empty_reply(response)) {
         json again;
         bool again_dropped = false;  // a pass that fails can still set it
-        if (!pass(tc::redraw(request, ++draws), again, &again_dropped, /*note_pass=*/false)) break;
+        std::vector<std::string> again_dropped_names;
+        if (!pass(tc::redraw(request, ++draws), again, &again_dropped,
+                  /*note_pass=*/false, &again_dropped_names)) break;
         response = std::move(again);
         reply = tc::reply_message(response);
         dropped_call = again_dropped;
+        dropped_names = std::move(again_dropped_names);
     }
     const char * empty = draws == 0 ? "-"
                        : dropped_call || !tc::empty_reply(response) ? "redrawn" : "kept";
@@ -4619,24 +4746,42 @@ bool HttpServer::serve_with_tool_checks(SocketHandle fd, ParsedRequest & req,
         }
     }
     // A reply whose tool-call syntax produced no callable call has had that
-    // text dropped, so the turn would go out as prose and the work would never
-    // start. Re-ask once: the note names the tools this session has and asks
-    // for a call that can run. A dropped call is usually a call to a tool that
-    // does not exist here, but it can also be a declared tool whose arguments
-    // did not parse, so the note covers both without claiming which.
+    // text dropped, so the turn would go out as prose (or empty) and the work
+    // would never start. Re-ask up to kDroppedCallRetries times: the note names
+    // any undeclared tool(s) that were rejected and lists the tools this session
+    // has, asking for a call that can run.
     const char * dropped = "-";
+    bool unresolved_dropped_call = false;
     if (!tools_off && dropped_call &&
         (!reply->contains("tool_calls") || (*reply)["tool_calls"].empty())) {
         // Record the attempt up front: a failed pass keeps the first reply, and
         // the log still has to show that recovery was tried.
         dropped = "kept";
-        json again;
-        bool again_dropped = false;
-        if (pass(tc::with_note(request, *reply, tc::dropped_call_note(request)), again,
-                 &again_dropped) && !again_dropped) {
+        unresolved_dropped_call = true;
+        std::vector<std::string> current_dropped_names = dropped_names;
+        for (int attempt = 1; attempt <= tc::kDroppedCallRetries; ++attempt) {
+            json retry_req = tc::with_note(
+                request, *reply, tc::dropped_call_note(request, current_dropped_names));
+            if (attempt > 1) retry_req = tc::redraw(retry_req, attempt - 1);
+            json again;
+            bool again_dropped = false;
+            std::vector<std::string> again_dropped_names;
+            if (!pass(retry_req, again, &again_dropped, /*note_pass=*/true,
+                      &again_dropped_names)) {
+                break;
+            }
+            if (again_dropped) {
+                if (!again_dropped_names.empty()) {
+                    current_dropped_names = std::move(again_dropped_names);
+                }
+                continue;
+            }
+            if (tc::empty_reply(again)) {
+                continue;
+            }
             // The first reply's tool text was suppressed, so keeping it would
-            // hand the client empty content. Any retry whose own call did not
-            // also drop is better: a tool call, or a plain answer.
+            // hand the client empty content. Any retry that produced a valid
+            // tool call or non-empty plain answer recovers the turn.
             json * again_reply = tc::reply_message(again);
             if (again_reply) {
                 const bool retried_with_call =
@@ -4645,6 +4790,8 @@ bool HttpServer::serve_with_tool_checks(SocketHandle fd, ParsedRequest & req,
                 response = std::move(again);
                 reply = tc::reply_message(response);
                 dropped = retried_with_call ? "replanned" : "answered";
+                unresolved_dropped_call = false;
+                break;
             }
         }
     }
@@ -4660,7 +4807,8 @@ bool HttpServer::serve_with_tool_checks(SocketHandle fd, ParsedRequest & req,
             replan = "replanned";
         }
     }
-    if (!tools_off && tc::needs_final_check(messages, *reply, checked_calls_)) {
+    if (!tools_off && !unresolved_dropped_call && !tc::empty_reply(response) &&
+        tc::needs_final_check(messages, *reply, checked_calls_)) {
         json again;
         json * again_reply = pass(tc::with_note(request, *reply, tc::kFinalNote), again)
             ? tc::reply_message(again) : nullptr;
@@ -6090,7 +6238,8 @@ std::string HttpServer::apply_unified_view(
             call.residency_action = resolve_draft_residency_action(
                 config_.draft_residency,
                 DraftResidencyContext{DraftResidencyUse::PFlashCompress, config_.lazy_draft,
-                                      !config_.draft_path.empty()});
+                                      !config_.draft_path.empty(),
+                                      config_.pflash_drafter_off_target});
             const auto started = std::chrono::steady_clock::now();
             result = backend_.compress(call);
             compress_ms = std::chrono::duration<double, std::milli>(
@@ -6903,9 +7052,7 @@ HttpServer::PreparedPrompt HttpServer::prepare_prompt(
         return prepared;
     }
 
-    if (config_.pflash &&
-        drafter_tokenizer_ != nullptr &&
-        !req.context_pruned) {
+    if (http_pflash_active() && !req.context_pruned) {
         const int prompt_tokens = (int) req.prompt_tokens.size();
         const bool should_compress =
             prompt_tokens >= config_.pflash_threshold;
@@ -7977,6 +8124,9 @@ void HttpServer::send_nonstream_response(
     if (req.dropped_tool_call_out && emitter.dropped_tool_call()) {
         *req.dropped_tool_call_out = true;
     }
+    if (req.dropped_tool_names_out && !emitter.dropped_tool_names().empty()) {
+        *req.dropped_tool_names_out = emitter.dropped_tool_names();
+    }
     if (req.finalized_tool_calls_out && req.finalized_tool_calls_set) {
         *req.finalized_tool_calls_out = emitter.tool_calls();
         *req.finalized_tool_calls_set = true;
@@ -8371,6 +8521,9 @@ void HttpServer::process_job(ServerJob * job) {
         if (req.dropped_tool_call_out && emitter.dropped_tool_call()) {
             *req.dropped_tool_call_out = true;
         }
+        if (req.dropped_tool_names_out && !emitter.dropped_tool_names().empty()) {
+            *req.dropped_tool_names_out = emitter.dropped_tool_names();
+        }
         if (req.finalized_tool_calls_out && req.finalized_tool_calls_set) {
             *req.finalized_tool_calls_out = emitter.tool_calls();
             *req.finalized_tool_calls_set = true;
@@ -8392,6 +8545,9 @@ void HttpServer::process_job(ServerJob * job) {
         // only readable now.
         if (req.dropped_tool_call_out && emitter.dropped_tool_call()) {
             *req.dropped_tool_call_out = true;
+        }
+        if (req.dropped_tool_names_out && !emitter.dropped_tool_names().empty()) {
+            *req.dropped_tool_names_out = emitter.dropped_tool_names();
         }
         if (req.finalized_tool_calls_out && req.finalized_tool_calls_set) {
             *req.finalized_tool_calls_out = emitter.tool_calls();
@@ -8820,7 +8976,8 @@ bool HttpServer::send_all(SocketHandle fd, const void * data, size_t len) {
     const char * p = (const char *)data;
     size_t sent = 0;
     // Stall deadline resets on each successful write (ds4 pattern).
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    const std::chrono::seconds stall(config_.client_stall_s);
+    auto deadline = std::chrono::steady_clock::now() + stall;
     while (sent < len) {
         auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
             deadline - std::chrono::steady_clock::now()).count();
@@ -8842,7 +8999,7 @@ bool HttpServer::send_all(SocketHandle fd, const void * data, size_t len) {
             return false;  // EPIPE, ECONNRESET, etc.
         }
         sent += n;
-        deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        deadline = std::chrono::steady_clock::now() + stall;
     }
     return true;
 }
@@ -8911,7 +9068,7 @@ void HttpServer::maybe_send_job_heartbeat(
 
     // The scheduler also takes write_mu when it switches from prefill
     // heartbeats to buffered token output.  Never hold that shared mutex
-    // across send_all()'s 30-second stall window.
+    // across send_all()'s stall window.
     const auto result = http_detail::try_send_sse_heartbeat(
         job->fd, job->heartbeat_offset);
     if (result == http_detail::HeartbeatSendResult::Disconnected) {

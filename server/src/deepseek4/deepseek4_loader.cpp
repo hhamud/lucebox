@@ -72,13 +72,6 @@ struct DS4Mmap {
     int     fd   = -1;
 #endif
 
-    bool is_fd_open() const {
-#if defined(_WIN32)
-        return hFile != INVALID_HANDLE_VALUE;
-#else
-        return fd >= 0;
-#endif
-    }
     void close_fd() {
 #if defined(_WIN32)
         if (hFile != INVALID_HANDLE_VALUE) { CloseHandle(hFile); hFile = INVALID_HANDLE_VALUE; }
@@ -2812,82 +2805,6 @@ static std::vector<MoeLayerDesc> make_ds4_moe_layer_descs(const DeepSeek4Weights
 
 }  // namespace
 
-bool build_deepseek4_moe_hybrid_storage_from_file(
-        const std::string & path,
-        ggml_backend_t backend,
-        const DeepSeek4Weights & w,
-        const MoeHybridPlacement & placement,
-        const MoeHybridConfig * cfg_override,
-        MoeHybridStorage & out,
-        std::string * err) {
-    ggml_context * expert_meta = nullptr;
-    gguf_init_params gip{};
-    gip.no_alloc = true;
-    gip.ctx = &expert_meta;
-    gguf_context * gctx = gguf_init_from_file(path.c_str(), gip);
-    if (!gctx) {
-        if (err) *err = "failed to re-open GGUF for expert loading";
-        return false;
-    }
-
-    DS4Mmap mmap;
-    std::string mmap_err;
-    if (!mmap.open_ro(path, mmap_err)) {
-        gguf_free(gctx);
-        if (expert_meta) ggml_free(expert_meta);
-        if (err) *err = mmap_err;
-        return false;
-    }
-
-    const size_t data_start = gguf_get_data_offset(gctx);
-    const auto * file_bytes = static_cast<const uint8_t *>(mmap.addr);
-    std::vector<LayerExpertFileData> layer_file_data((size_t)w.n_layer);
-    bool bad_bounds = false;
-    std::string bounds_err;
-
-    for (int il = 0; il < w.n_layer; ++il) {
-        char name[128];
-        auto find_tensor_data = [&](const char * suffix) -> ExpertTensorFileData {
-            std::snprintf(name, sizeof(name), "blk.%d.%s.weight", il, suffix);
-            int64_t tid = gguf_find_tensor(gctx, name);
-            if (tid < 0) return {};
-            const size_t tensor_off = gguf_get_tensor_offset(gctx, tid);
-            const size_t sz = gguf_get_tensor_size(gctx, tid);
-            if (!gguf_tensor_in_file(data_start, tensor_off, sz, mmap.len)) {
-                bad_bounds = true;
-                bounds_err = gguf_bounds_error("deepseek4 expert GGUF", name,
-                                               ggml_type_name(gguf_get_tensor_type(gctx, tid)),
-                                               data_start, tensor_off, sz, mmap.len);
-                return {};
-            }
-            const size_t off = data_start + tensor_off;
-            return { file_bytes + off, sz };
-        };
-
-        layer_file_data[(size_t)il].gate_exps = find_tensor_data("ffn_gate_exps");
-        layer_file_data[(size_t)il].up_exps = find_tensor_data("ffn_up_exps");
-        layer_file_data[(size_t)il].down_exps = find_tensor_data("ffn_down_exps");
-        if (bad_bounds) {
-            mmap.close_map();
-            gguf_free(gctx);
-            if (expert_meta) ggml_free(expert_meta);
-            if (err) *err = bounds_err;
-            return false;
-        }
-    }
-
-    const std::vector<MoeLayerDesc> layer_descs = make_ds4_moe_layer_descs(w);
-
-    const MoeHybridConfig cfg = cfg_override ? *cfg_override : make_ds4_moe_hybrid_config(w);
-    const bool ok = build_moe_hybrid_storage_from_file(
-        cfg, backend, placement, layer_descs, layer_file_data, out, err);
-
-    mmap.close_map();
-    gguf_free(gctx);
-    if (expert_meta) ggml_free(expert_meta);
-    return ok;
-}
-
 bool build_deepseek4_moe_hybrid_storage_from_file_with_mmap(
         const std::string & path,
         ggml_backend_t backend,
@@ -2996,19 +2913,9 @@ bool rematerialize_deepseek4_moe_hybrid_hot_experts(
                                                 read_file ? &reader : nullptr);
 }
 
-bool build_deepseek4_moe_hybrid_storage_from_file(
-        const std::string & path,
-        ggml_backend_t backend,
-        const DeepSeek4Weights & w,
-        const MoeHybridPlacement & placement,
-        MoeHybridStorage & out,
-        std::string * err) {
-    return build_deepseek4_moe_hybrid_storage_from_file(
-        path, backend, w, placement, nullptr, out, err);
-}
-
 void free_deepseek4_weights(DeepSeek4Weights & w) {
     deepseek4_release_runtime_graphs(w);
+    w.lora.reset();
     // Drop expert registry entries before their GPU buffers. Otherwise reloads can
     // resolve a reused device address to stale decode tables.
     for (auto & L : w.layers) {
@@ -3058,6 +2965,67 @@ void free_deepseek4_weights(DeepSeek4Weights & w) {
     w.embedder.tok_embd_owned.clear();
     w.embedder.tok_embd_bytes = nullptr;
     w.moe_hybrid = false;
+}
+
+std::unordered_map<std::string, const ggml_tensor *> build_deepseek4_lora_target_map(
+        const DeepSeek4Weights & w,
+        int layer_begin,
+        int layer_end,
+        bool include_output) {
+    std::unordered_map<std::string, const ggml_tensor *> map;
+    auto reg = [&](const std::string & name, const ggml_tensor * t) {
+        if (t) map.emplace(name, t);
+    };
+
+    if (include_output) {
+        reg("output.weight", w.output);
+    }
+
+    const int n_layers = (int)w.layers.size();
+    const int lo = std::max(0, layer_begin);
+    const int hi = (layer_end < 0) ? n_layers : std::min(layer_end, n_layers);
+    for (int i = lo; i < hi; ++i) {
+        const DeepSeek4Layer & L = w.layers[(size_t)i];
+        const std::string p = "blk." + std::to_string(i) + ".";
+
+        // MLA attention projections
+        reg(p + "attn_q_a.weight", L.attn_q_a);
+        reg(p + "attn_q_b.weight", L.attn_q_b);
+        reg(p + "attn_kv.weight", L.attn_kv);
+        reg(p + "attn_output_a.weight", L.attn_output_a);
+        reg(p + "attn_output_b.weight", L.attn_output_b);
+
+        // Learned KV compressor projections
+        reg(p + "attn_compressor_kv.weight", L.attn_compressor_kv);
+        reg(p + "attn_compressor_gate.weight", L.attn_compressor_gate);
+
+        // Indexer projections (V4 + V4.1)
+        reg(p + "indexer.attn_q_b.weight", L.indexer_attn_q_b);
+        reg(p + "indexer.proj.weight", L.indexer_proj);
+        reg(p + "indexer_compressor_kv.weight", L.indexer_compressor_kv);
+        reg(p + "indexer_compressor_gate.weight", L.indexer_compressor_gate);
+        reg(p + "indexer.attn_k.weight", L.indexer_k);
+
+        // Engram (V4.1): accept both llama.cpp and DwarfStar naming conventions;
+        // load_lora_adapters deduplicates by base tensor pointer.
+        reg(p + "engram_wkv.weight", L.engram_wkv);
+        reg(p + "engram_kv.weight", L.engram_wkv);
+
+        // MoE router runs on backend_ in both monolithic and hybrid paths.
+        reg(p + "ffn_gate_inp.weight", L.ffn_gate_inp);
+
+        // Routed 3D experts and shared experts only run through the backend_
+        // graphs when the model is monolithic (not MoE-hybrid).
+        if (!w.moe_hybrid) {
+            reg(p + "ffn_gate_shexp.weight", L.ffn_gate_shexp);
+            reg(p + "ffn_up_shexp.weight", L.ffn_up_shexp);
+            reg(p + "ffn_down_shexp.weight", L.ffn_down_shexp);
+            reg(p + "ffn_gate_exps.weight", L.ffn_gate_exps);
+            reg(p + "ffn_up_exps.weight", L.ffn_up_exps);
+            reg(p + "ffn_down_exps.weight", L.ffn_down_exps);
+        }
+    }
+    return map;
 }
 
 }  // namespace luce::common

@@ -439,8 +439,8 @@ Qwen35DFlashTarget::Qwen35DFlashTarget(
     : w_(w), cache_(cache), backend_(backend), sg_(sg),
       kq_stride_pad_(kq_stride_pad), fa_window_(fa_window),
       active_sg_(&sg) {
-    capture_ids_.assign(w.capture_layer_ids,
-                        w.capture_layer_ids + w.n_capture_layers);
+    capture_ids_.assign(w.capture_layer_ids.begin(),
+                        w.capture_layer_ids.begin() + w.n_capture_layers);
 }
 
 bool Qwen35DFlashTarget::verify_batch(
@@ -518,6 +518,8 @@ bool Qwen35DFlashTarget::verify_batch(
                            /*keep_base_ssm_state=*/keep_base,
                            replay_slot_ids,
                            /*capture_q_all=*/false,
+                           /*capture_q_all_start=*/-1,
+                           /*capture_q_all_count=*/0,
                            maskless_causal)) {
         std::fprintf(stderr, "verify_batch: build_target_step failed (base=%d n=%d)\n", base_pos, n_tokens);
         return false;
@@ -1642,6 +1644,31 @@ bool Qwen35DFlashTarget::project_hidden_to_tokens(
     tokens_out.resize(n_tokens);
     ggml_backend_tensor_get(proj_sg_.argmax_tokens, tokens_out.data(), 0,
                             sizeof(int32_t) * n_tokens);
+    return true;
+}
+
+bool Qwen35DFlashTarget::project_hidden_to_logits(
+        const float * hidden,
+        int n_tokens,
+        std::vector<float> & logits_out) {
+    if (n_tokens <= 0 || !hidden) return false;
+
+    if (!build_lm_head_projection_step(proj_sg_, w_, backend_, n_tokens,
+                                       /*apply_out_norm=*/false,
+                                       /*with_argmax=*/false)) {
+        return false;
+    }
+
+    ggml_backend_tensor_set(proj_sg_.hidden_input, hidden, 0,
+                            sizeof(float) * (size_t)n_tokens * (size_t)w_.n_embd);
+
+    auto st = ggml_backend_graph_compute(backend_, proj_sg_.gf);
+    if (st != GGML_STATUS_SUCCESS) return false;
+
+    const size_t vocab = static_cast<size_t>(proj_sg_.logits->ne[0]);
+    logits_out.resize(vocab * static_cast<size_t>(n_tokens));
+    ggml_backend_tensor_get(proj_sg_.logits, logits_out.data(), 0,
+                            sizeof(float) * logits_out.size());
     return true;
 }
 

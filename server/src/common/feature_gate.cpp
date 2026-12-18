@@ -6,6 +6,7 @@
 #include "paged_attention_config.h"
 
 #include <climits>
+#include <cmath>
 
 namespace luce::common {
 
@@ -77,18 +78,16 @@ std::string check_feature_compatibility(
 
     // ── vision projector × architecture / placement
     // DeepSeek V4 Vision and DeepSeek V4.1 Flash share the DeepSeek4 image
-    // path; qwen35 and qwen4exp share the Qwen3-VL vision tower. The backend
-    // checks that the projector matches the model.
+    // path; Qwen3.5/3.8 and Qwen4Exp share the Qwen3VL vision tower.
     const bool deepseek_vision = arch_is_deepseek4_family(arch);
-    const bool qwen_vision = arch == "qwen35" || arch == "qwen4exp";
+    const bool qwen_vision = (arch == "qwen35" || arch == "qwen4exp");
     const bool nemochonk_vision = arch == "nemochonk";
     if (args.mmproj_path.has_value()) {
-        if ((!deepseek_vision && !qwen_vision && !nemochonk_vision) ||
-            args.device.is_layer_split() ||
+        if ((!deepseek_vision && !qwen_vision && !nemochonk_vision) || args.device.is_layer_split() ||
             args.device.is_tensor_parallel() || args.remote_target_shard.enabled() ||
             (deepseek_vision && args.max_concurrency != 1 && !args.paged_attention)) {
-            return "--mmproj requires a local DeepSeek4, Qwen3.5, Qwen4Exp or NemoChonk backend that is "
-                   "not split across GPUs by layer or tensor (DeepSeek4 batching needs --paged-attention)";
+            return "--mmproj requires a local DeepSeek4, Qwen3.5, Qwen4Exp or NemoChonk backend that is not "
+                   "split across GPUs by layer or tensor (DeepSeek4 batching needs --paged-attention)";
         }
         if (deepseek_vision && target_backend != PlacementBackend::Hip) {
             return "--mmproj with DeepSeek4 requires a HIP backend";
@@ -107,6 +106,41 @@ std::string check_feature_compatibility(
     }
     if (args.ple_path.has_value() && arch != "qwen4exp") {
         return "--ple is only supported for qwen4exp models";
+    }
+
+    // ── LoRA adapters × architecture / placement
+    // Failing fast ensures an operator-requested --lora adapter is never
+    // silently dropped on an unsupported architecture or split placement.
+    if (!args.loras.empty()) {
+        for (const LoraAdapterSpec & spec : args.loras) {
+            if (spec.path.empty()) {
+                return "--lora requires a non-empty adapter path";
+            }
+            if (!std::isfinite(spec.scale)) {
+                return "--lora-scale requires a finite float value";
+            }
+        }
+        if (!arch_supports_lora(arch, /*is_layer_split=*/false)) {
+            std::string supported;
+            for (const ArchCapabilities & caps : kArchCapabilities) {
+                if (caps.lora == FeatureSupport::Never) continue;
+                if (!supported.empty()) supported += ", ";
+                supported += caps.arch;
+            }
+            return "--lora is not supported on architecture '" + arch +
+                   "' (supported: " + supported + ")";
+        }
+        if (args.device.is_tensor_parallel() ||
+            args.remote_target_shard.enabled() ||
+            args.cluster.enabled()) {
+            return "--lora is not supported with tensor-parallel, "
+                   "remote target shard, or cluster placement";
+        }
+        if (args.device.is_layer_split() &&
+            !arch_supports_lora(arch, /*is_layer_split=*/true)) {
+            return "--lora with layer-split placement is not supported on architecture '" +
+                   arch + "'";
+        }
     }
 
     // ── PFlash enablement × drafter model
@@ -295,8 +329,10 @@ std::string check_feature_compatibility(
                    "only for concurrent dense Qwen3.5 serving "
                    "(--max-concurrency > 1)";
         }
-        if (admission.fixed_kvflash_requested()) {
-            return "--paged-attention cannot be combined with KVFlash";
+        if (admission.fixed_kvflash_requested() &&
+            (args.max_concurrency <= 1 || arch != "qwen35")) {
+            return "--paged-attention cannot be combined with KVFlash "
+                   "(requires dense Qwen3.5 with --max-concurrency > 1)";
         }
         if (arch_is_deepseek4_family(arch)) {
             if (target_backend != PlacementBackend::Hip) {
@@ -345,15 +381,18 @@ std::string check_feature_compatibility(
                    "supported only for dense Qwen3.5 (use --max-concurrency 1)";
         }
         if (!args.paged_attention) {
-            if (arch != "qwen4exp")
+            const bool is_inkling2 = arch_is_inkling2_family(arch);
+            if (arch != "qwen4exp" && !is_inkling2)
                 return "--max-concurrency requires --paged-attention";
+            if (is_inkling2 && !args.draft_path.has_value())
+                return "inkling2 concurrent serving requires a 2DSD --draft";
             if (args.kv_pool_tokens != 0)
-                return "qwen4exp full-cache concurrency does not use --kv-pool-tokens";
-            if (args.device.max_ctx <= 0)
-                return "qwen4exp full-cache concurrency requires a positive --max-ctx";
+                return arch + " full-cache concurrency does not use --kv-pool-tokens";
+            if (args.device.max_ctx <= 0 && !args.device.fit_ctx)
+                return arch + " full-cache concurrency requires a positive --max-ctx";
             if (args.device.is_layer_split() || args.device.is_tensor_parallel() ||
                 args.remote_target_shard.enabled())
-                return "qwen4exp full-cache concurrency requires one local target device";
+                return arch + " full-cache concurrency requires one local target device";
         }
         // Physical capacity is memory-derived and capped independently of the
         // logical slot count, so max-concurrency no longer multiplies max_ctx
@@ -423,6 +462,12 @@ std::string check_feature_compatibility(
     if (args.ds4_expert_top_k != 0 && !local_ds4) {
         return "--ds4-expert-top-k currently requires a single local "
                "DeepSeek4 backend";
+    }
+
+    // ── --verify-expert-budget × architecture/adapter
+    if (args.verify_expert_budget != 0 && !local_ds4) {
+        return "--verify-expert-budget is supported only on a single local "
+               "DeepSeek4/4.1 backend";
     }
 
     // ── expert placement × architecture/adapter

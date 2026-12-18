@@ -38,7 +38,9 @@ public:
         std::string path;
         std::optional<std::string> mmproj_path;
         std::optional<DevicePlacement> mmproj_device;
+        size_t max_request_images = MAX_REQUEST_IMAGES;
         std::optional<std::string> ple_path;
+        std::vector<LoraAdapterSpec> loras;
         GgufModelInfo metadata;
     };
 
@@ -55,6 +57,7 @@ public:
         bool paged_attention = false;
         long long kv_pool_tokens = 0;
         long long kv_pool_reserve_bytes = 0;
+        int kvflash_drafter_gpu = -1;
         int pflash_reserve_gpu = -1;
         long long pflash_reserve_bytes = 0;
         long long pflash_reserve_bytes_per_token = 0;
@@ -91,6 +94,7 @@ public:
 
         PrefillAttentionMode prefill_mode = PrefillAttentionMode::Exact;
         int expert_top_k = 0;
+        int verify_expert_budget = 0;
         bool fused_decode = false;
         bool fused_verify_f16_kv = false;
         std::string expert_placement;

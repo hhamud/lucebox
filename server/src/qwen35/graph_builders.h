@@ -117,20 +117,6 @@ bool build_layer_prefn_step(
     int kq_stride_pad = KQ_MASK_PAD,
     bool kvflash = false);
 
-// Full layer graph for hybrid decode: pre-FFN + MoE FFN + shared + residual in one compute.
-// Output: sg.hidden_input = layer_output, sg.moe_selected = router selections.
-bool build_hybrid_full_layer_step(
-    StepGraph & sg,
-    const TargetWeights & w,
-    TargetCache & cache,
-    ggml_backend_t backend,
-    int layer_idx,
-    int kv_start,
-    int n_tokens,
-    bool with_mask,
-    int fa_window = 0,
-    int kq_stride_pad = KQ_MASK_PAD);
-
 bool qwen35_supports_maskless_causal(
     ggml_backend_t backend,
     const TargetWeights & w,
@@ -228,6 +214,8 @@ bool build_target_step(
     bool keep_base_ssm_state = false,
     ggml_tensor * single_replay_slot_ids = nullptr,
     bool capture_q_all = false,
+    int capture_q_all_start = -1,
+    int capture_q_all_count = 0,
     bool maskless_causal = false);
 
 // Full target forward: DDTree tree-verify mode.
@@ -276,11 +264,15 @@ bool build_ar_step_with_inputs(
     int n_embd,
     int32_t rope_pos);
 
-// LM-head projection: project draft hidden states through the target output matrix.
+// LM-head projection: project hidden states through the target output matrix
+// (plus optional final RMSNorm + out_norm when projecting unnormalized target
+// residual hidden states).
 bool build_lm_head_projection_step(
     StepGraph & sg,
     const TargetWeights & w,
     ggml_backend_t backend,
-    int n_tokens);
+    int n_tokens,
+    bool apply_out_norm = false,
+    bool with_argmax = true);
 
 }  // namespace luce::common

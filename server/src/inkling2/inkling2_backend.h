@@ -12,6 +12,7 @@
 #pragma once
 
 #include "common/adaptive_spec_width.h"
+#include "common/lora_spec.h"
 #include "common/model_backend.h"
 #include "pflash/pflash_drafter.h"
 #include "placement/placement_config.h"
@@ -35,6 +36,7 @@ struct Inkling2BackendConfig {
     DevicePlacement             device;
     std::optional<DevicePlacement> expert_device;
     int                         chunk = 512;
+    int                         max_concurrency = 1; // >1 enables batched multi-stream Inkling2SeqEngine (2DSD)
     ggml_type                   cache_type_k = GGML_TYPE_COUNT; // COUNT -> Q8_0 default (or F16 via --cache-type-k f16)
     ggml_type                   cache_type_v = GGML_TYPE_COUNT;
     // PFlash: when the drafter scores beside the resident model on GPU pflash_gpu (-1: none),
@@ -42,6 +44,7 @@ struct Inkling2BackendConfig {
     int                         pflash_gpu = -1;
     size_t                      pflash_bytes = 0;
     size_t                      pflash_bytes_per_token = 0;
+    std::vector<LoraAdapterSpec> loras;
 };
 
 struct Inkling2Snapshot {
@@ -71,6 +74,9 @@ public:
 
     // ModelBackend interface
     void print_ready_banner() const override;
+    std::vector<std::array<uint8_t, 20>> lora_content_digests() const override {
+        return lora_digests_;
+    }
     int prefill_chunk_size() const override { return chunk_; }
     int context_limit() const override { return cache_.max_ctx; }
 
@@ -104,6 +110,8 @@ public:
     void free_drafter() override;
     bool pflash_gives_candidate_scores() const override { return true; }
 
+    BatchEngine * batch_engine() override { return seq_engine_.get(); }
+
     void shutdown() override;
 
 private:
@@ -111,7 +119,7 @@ private:
     void warm_up();
     size_t pflash_reserve(ggml_backend_t device, int ctx) const;
     bool load_all();
-    void release_device_state();
+    void release_device_state(bool keep_plan = false);
     void release_all();
     std::string resolve_dspark_path() const;
 
@@ -120,7 +128,9 @@ private:
     ggml_backend_t        expert_backend_ = nullptr;
     ggml_backend_t        snap_backend_   = nullptr;
     Inkling2Weights       weights_;
+    std::vector<std::array<uint8_t, 20>> lora_digests_;
     Inkling2Cache         cache_;
+    std::unique_ptr<BatchEngine> seq_engine_;
     int                   chunk_          = 512;
     int                   fitted_max_ctx_ = 0;
     int                   fitted_remote_split_pos_ = -1;

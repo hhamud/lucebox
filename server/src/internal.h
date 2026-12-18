@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #if defined(_WIN32)
@@ -28,10 +29,12 @@
 #include "luce.h"
 #include "common/paged_attention_config.h"
 #include "common/pinned_transfer.h"
+#include "common/platform_io.h"
 
 namespace luce::common {
 
 struct MoeHybridStorage;
+struct LoraWeights;
 
 // Single source of truth for error reporting.
 // All loaders / graph builders push into this via set_last_error(...).
@@ -178,8 +181,11 @@ struct CpuEmbedder {
     int64_t          n_vocab = 0;
     size_t           row_bytes = 0;             // bytes per row in the quant format
     std::vector<uint8_t> tok_embd_owned;        // optional owned tok_embd payload
+    FileIdentity     tok_embd_source_id{};      // file identity that populated tok_embd_owned
+    uint64_t         tok_embd_source_offset = 0;
 
     ~CpuEmbedder();
+    void reset();
     // Dequantize N rows specified by `ids` into `out_f32` (shape [n_embd, n]).
     // Values are written contiguously row-major (n_embd fast axis).
     bool embed(const int32_t * ids, int n, float * out_f32) const;
@@ -201,6 +207,7 @@ struct TargetWeights {
     ggml_tensor * out_norm = nullptr;        // [hidden]
     ggml_tensor * output   = nullptr;        // [hidden, vocab]  (lm_head)
     std::shared_ptr<MoeHybridStorage> moe_hybrid; // optional hybrid storage (hot/cold expert split)
+    std::shared_ptr<LoraWeights> lora;            // optional runtime LoRA adapters (--lora)
 
     // Metadata from GGUF (validated at load time)
     int full_attention_interval = 4;
@@ -271,8 +278,10 @@ struct TargetWeights {
     // Target layer IDs captured for the DFlash draft model.
     // Computed from n_layer at load time: step = (n_layer - 2) / (N - 1),
     // ids[k] = 1 + k * step.  E.g. 27B→{1,16,31,46,61}, 9B→{1,8,15,22,29}.
+    // A drafter that names its own layers replaces both the count and the
+    // ids (resolve_drafter_capture_layers) before the feature ring is sized.
     int n_capture_layers = LUCE_DRAFT_N_TARGET_LAYERS;
-    int capture_layer_ids[LUCE_DRAFT_N_TARGET_LAYERS] = {1, 16, 31, 46, 61};
+    std::vector<int> capture_layer_ids = {1, 16, 31, 46, 61};
 };
 
 // Check if a token is an end-of-sequence marker for the given target weights.
@@ -321,6 +330,15 @@ bool load_bailingmoe3_gguf(const std::string & path,
                            TargetWeights & out);
 
 void free_target_weights(TargetWeights & w);
+
+// Map canonical GGUF tensor names to LoRA-enabled 2D/3D base weights in `w`.
+// For layer-split shards, restrict to [layer_begin, layer_end) and pass
+// include_output=true only on the shard that owns the LM head.
+std::unordered_map<std::string, const ggml_tensor *> build_qwen35_lora_target_map(
+    const TargetWeights & w,
+    int layer_begin = 0,
+    int layer_end = -1,
+    bool include_output = true);
 
 // ─── Draft weights (z-lab DFlash, bf16) ───────────────────────────
 
@@ -464,6 +482,18 @@ bool load_draft_gguf(const std::string & path,
                      const TargetWeights * target = nullptr);
 
 void free_draft_weights(DraftWeights & w);
+
+// Evenly spaced capture layers through an n_layer target:
+// step = (n_layer - 2) / (n_capture - 1), ids[k] = 1 + k * step.
+// Always n_capture ids (empty only for n_capture <= 0).
+std::vector<int> derive_capture_layer_ids(int n_layer, int n_capture);
+
+// Sets the target's capture layers to the drafter's: its fc width gives the
+// count, its target_layer_ids (or the derivation above) the ids. A drafter
+// without a count keeps the target's. Call before the feature ring is sized;
+// false, with err, when the layers do not fit the target.
+bool resolve_drafter_capture_layers(const DraftWeights & dw, TargetWeights & w,
+                                    std::string & err);
 
 // ─── Target cache (persistent state between forward calls) ────────
 
@@ -696,7 +726,7 @@ struct PrefixSnapshot {
     // OwnedSnapshot holds tensors only, so a pooled snapshot (KV in the pager
     // blob) would be written with no KV and restore garbage: never persist it.
     bool disk_persistable() const {
-        return !is_pooled && !state_only &&
+        return !is_pooled && !state_only && kv_start == 0 &&
                (layout == Layout::dense || layout == Layout::paged);
     }
 };
@@ -783,7 +813,8 @@ bool snapshot_paged_target_cache(
     int block_size,
     int token_count,
     PrefixSnapshot & snap,
-    const PrefixSnapshot * base_kv = nullptr);
+    const PrefixSnapshot * base_kv = nullptr,
+    size_t pinned_full_blocks = 0);
 
 // Atomically replace a paged snapshot. The incumbent remains valid when
 // allocation, layout validation, or any staged copy fails.
@@ -795,7 +826,8 @@ bool replace_paged_target_cache(
     int token_count,
     PrefixSnapshot & destination,
     PrefixSnapshot * displaced = nullptr,
-    const PrefixSnapshot * base_kv = nullptr);
+    const PrefixSnapshot * base_kv = nullptr,
+    size_t pinned_full_blocks = 0);
 
 // Restore a copied paged snapshot into fresh destination pages and one
 // recurrent-state slab. `block_table` describes the destination sequence and
@@ -1087,6 +1119,8 @@ struct QwenGraphInputs {
     bool q_capture = false;
     // Also copy the last min(n_tokens, 64) tokens' Q into cache.q_cap_all (recall / UQ prefill only).
     bool q_capture_all = false;
+    int  q_capture_all_start = -1;  // >= 0: slice [start, start + count) instead of trailing n_tokens
+    int  q_capture_all_count = 0;
 
     // SpecLA topology masks for the fully factorized compatibility route.
     ggml_tensor * specla_m_strict = nullptr;

@@ -858,30 +858,30 @@ void test_feature_gate_vision_projector_by_architecture() {
     CHECK(gate_result(args, "qwen35", PlacementBackend::Hip).empty());
     CHECK(gate_result(args, "qwen4exp", PlacementBackend::Hip).empty());
     CHECK(gate_result(args, "qwen4exp", PlacementBackend::Cuda).empty());
-    // qwen4exp's concurrent engine routes image requests through a cold AR
-    // slot path, so any supported slot count is admitted on one target.
-    for (const auto backend : {PlacementBackend::Cuda, PlacementBackend::Hip}) {
-        BackendArgs concurrent = gate_args_hip_deepseek4();
-        concurrent.device.backend = backend;
-        concurrent.mmproj_path = "/nonexistent/vision.gguf";
-        for (int slots : {1, 2, LUCE_MAX_CONCURRENCY}) {
-            concurrent.max_concurrency = slots;
-            CHECK(gate_result(concurrent, "qwen4exp", backend).empty());
-        }
-        concurrent.max_concurrency = 2;
-        BackendArgs layer_split = concurrent;
-        layer_split.device.layer_split_gpus = {0, 1};
-        layer_split.device.layer_split_backends = {backend, backend};
-        CHECK(!gate_result(layer_split, "qwen4exp", backend).empty());
-        BackendArgs tensor = layer_split;
-        tensor.device.split_mode = TargetSplitMode::Tensor;
-        CHECK(!gate_result(tensor, "qwen4exp", backend).empty());
-        BackendArgs remote = concurrent;
-        remote.remote_target_shard.ipc_bin = "/usr/bin/target-shard";
-        CHECK(!gate_result(remote, "qwen4exp", backend).empty());
-    }
-    args.max_concurrency = 1;
     CHECK(!gate_result(args, "laguna", PlacementBackend::Hip).empty());
+    // Qwen4Exp accepts --mmproj with concurrent slots and --expert-device, but
+    // refuses layer split, tensor parallel, remote target shard, and --mmproj-device.
+    {
+        BackendArgs q4;
+        q4.model_path = "/nonexistent/qwen4.gguf";
+        q4.mmproj_path = "/nonexistent/mmproj.gguf";
+        q4.device.backend = PlacementBackend::Hip;
+        q4.device.gpu = 0;
+        q4.max_concurrency = 4;
+        DevicePlacement expert;
+        expert.backend = PlacementBackend::Hip;
+        expert.gpu = 1;
+        q4.expert_device = expert;
+        CHECK(gate_result(q4, "qwen4exp", PlacementBackend::Hip).empty());
+        q4.mmproj_device = expert;
+        CHECK(!gate_result(q4, "qwen4exp", PlacementBackend::Hip).empty());
+        q4.mmproj_device.reset();
+        CHECK(parse_placement_device_list("hip:0,hip:1", q4.device));
+        q4.device.split_mode = TargetSplitMode::Layer;
+        CHECK(!gate_result(q4, "qwen4exp", PlacementBackend::Hip).empty());
+        q4.device.split_mode = TargetSplitMode::Tensor;
+        CHECK(!gate_result(q4, "qwen4exp", PlacementBackend::Hip).empty());
+    }
     // Batched DeepSeek serving takes images through the paged engine only.
     args.max_concurrency = 4;
     CHECK(!gate_result(args, "deepseek41", PlacementBackend::Hip).empty());
@@ -896,12 +896,6 @@ void test_feature_gate_vision_projector_by_architecture() {
     encoder.gpu = 0;
     args.mmproj_device = encoder;
     CHECK(!gate_result(args, "deepseek41", PlacementBackend::Hip).empty());
-    // Only DeepSeek4 has a separate vision-encoder GPU; qwen4exp keeps it on the target.
-    args.paged_attention = false;
-    args.max_concurrency = 2;
-    encoder.gpu = 1;
-    args.mmproj_device = encoder;
-    CHECK(!gate_result(args, "qwen4exp", PlacementBackend::Hip).empty());
 }
 
 void test_feature_gate_kvflash_requires_reading_arch() {
@@ -953,6 +947,40 @@ void test_inkling2_hip_only_and_verify_width() {
     }
 }
 
+// The auto-sized paged KV pool: what free memory holds, capped by the
+// logical contexts, in whole blocks.
+void test_paged_kv_auto_pool_sizing() {
+    PagedKvAutoBudget budget;
+    budget.free_bytes = 10'000;
+    budget.fixed_cache_bytes = 1'000;
+    budget.reserve_bytes = 1'000;
+    budget.bytes_per_token = 10;
+    // Memory could hold 800 tokens, but four 128-token logical contexts cap
+    // the useful physical pool at 512.
+    CHECK(paged_kv_auto_pool_tokens(128, 4, budget) == 512);
+
+    budget.free_bytes = 5'000;
+    // 300 raw tokens round down to 288 (18 whole blocks).
+    CHECK(paged_kv_auto_pool_tokens(128, 4, budget) == 288);
+    budget.free_bytes = 1'999;
+    CHECK(paged_kv_auto_pool_tokens(128, 4, budget) == 0);
+    budget.free_bytes = 5'000;
+    budget.bytes_per_token = 0;
+    CHECK(paged_kv_auto_pool_tokens(128, 4, budget) == 0);
+
+    // A representative 24 GiB-card post-weight budget can keep one 32K
+    // context plus oversubscription headroom without allocating 16 x 32K.
+    budget.free_bytes = 10LL * 1024 * 1024 * 1024;
+    budget.fixed_cache_bytes = 4LL * 1024 * 1024 * 1024;
+    budget.reserve_bytes = 1536LL * 1024 * 1024;
+    budget.bytes_per_token = 64 * 1024;
+    const int64_t headline =
+        paged_kv_auto_pool_tokens(32768, 16, budget);
+    CHECK(headline == 73728);
+    CHECK(headline >= 32768);
+    CHECK(headline < 16LL * 32768);
+}
+
 void test_feature_gate_ple_requires_qwen4exp() {
     BackendArgs args;
     args.model_path = "/nonexistent/model.gguf";
@@ -960,6 +988,104 @@ void test_feature_gate_ple_requires_qwen4exp() {
     CHECK(gate_result(args, "qwen4exp", PlacementBackend::Hip).empty());
     CHECK(!gate_result(args, "qwen35", PlacementBackend::Hip).empty());
     CHECK(!gate_result(args, "deepseek41", PlacementBackend::Hip).empty());
+}
+
+void test_feature_gate_lora_by_architecture_and_placement() {
+    CHECK(arch_supports_lora("qwen35", false));
+    CHECK(arch_supports_lora("qwen35", true));
+    CHECK(arch_supports_lora("qwen35moe", false));
+    CHECK(arch_supports_lora("qwen3", false));
+    CHECK(arch_supports_lora("gemma4", false));
+    CHECK(arch_supports_lora("gemma4", true));
+    CHECK(arch_supports_lora("qwen4exp", false));
+    CHECK(arch_supports_lora("deepseek4", false));
+    CHECK(arch_supports_lora("deepseek4", true));
+    CHECK(arch_supports_lora("deepseek41", false));
+    CHECK(!arch_supports_lora("deepseek41", true));
+    CHECK(arch_supports_lora("inkling2", false));
+    CHECK(arch_supports_lora("inkling2_loop", false));
+    CHECK(!arch_supports_lora("laguna", false));
+    CHECK(!arch_supports_lora("bailingmoe3", false));
+
+    BackendArgs args;
+    args.model_path = "/nonexistent/model.gguf";
+    args.loras.push_back(LoraAdapterSpec{"/nonexistent/adapter.gguf", 0.75f});
+
+    for (const char * ok_arch : {"qwen35", "qwen35moe", "qwen3", "gemma4",
+                                 "qwen4exp", "deepseek4", "deepseek41",
+                                 "inkling2", "inkling2_loop"}) {
+        CHECK(gate_result(args, ok_arch, PlacementBackend::Hip).empty());
+    }
+    for (const char * cuda_arch : {"qwen35", "qwen35moe", "qwen3", "gemma4",
+                                   "qwen4exp", "deepseek4", "deepseek41"}) {
+        CHECK(gate_result(args, cuda_arch, PlacementBackend::Cuda).empty());
+    }
+
+    for (const char * bad_arch : {"laguna", "bailingmoe3"}) {
+        const std::string err = gate_result(args, bad_arch, PlacementBackend::Hip);
+        CHECK(!err.empty());
+        CHECK(err.find("--lora is not supported") != std::string::npos);
+    }
+
+    // Local layer-split placement is accepted on layer-split-capable LoRA arches
+    // (qwen35, gemma4, deepseek4) and rejected on non-layer-split or unsupported arches.
+    BackendArgs split = args;
+    split.device.split_mode = TargetSplitMode::Layer;
+    split.device.layer_split_gpus = {0, 1};
+    split.device.layer_split_backends = {PlacementBackend::Hip, PlacementBackend::Hip};
+    CHECK(gate_result(split, "qwen35", PlacementBackend::Hip).empty());
+    CHECK(gate_result(split, "gemma4", PlacementBackend::Hip).empty());
+    CHECK(gate_result(split, "deepseek4", PlacementBackend::Hip).empty());
+
+    BackendArgs split_cuda = args;
+    split_cuda.device.backend = PlacementBackend::Cuda;
+    split_cuda.device.split_mode = TargetSplitMode::Layer;
+    split_cuda.device.layer_split_gpus = {0, 1};
+    split_cuda.device.layer_split_backends = {PlacementBackend::Cuda, PlacementBackend::Cuda};
+    CHECK(gate_result(split_cuda, "qwen35", PlacementBackend::Cuda).empty());
+    CHECK(gate_result(split_cuda, "gemma4", PlacementBackend::Cuda).empty());
+    CHECK(gate_result(split_cuda, "deepseek4", PlacementBackend::Cuda).empty());
+
+    CHECK(gate_result(split, "deepseek41", PlacementBackend::Hip).find("layer-split") !=
+          std::string::npos);
+    CHECK(gate_result(split, "qwen35moe", PlacementBackend::Hip).find("layer-split") !=
+          std::string::npos);
+    CHECK(gate_result(split, "laguna", PlacementBackend::Hip).find("--lora is not supported") !=
+          std::string::npos);
+
+    // Remote target shard IPC, tensor-parallel, and cluster placements are rejected.
+    BackendArgs remote_split = split;
+    remote_split.device.layer_split_backends = {PlacementBackend::Cuda, PlacementBackend::Hip};
+    remote_split.remote_target_shard.ipc_bin = "/usr/local/bin/luce_server";
+    CHECK(gate_result(remote_split, "qwen35", PlacementBackend::Cuda).find("remote target shard") !=
+          std::string::npos);
+    CHECK(gate_result(remote_split, "gemma4", PlacementBackend::Cuda).find("remote target shard") !=
+          std::string::npos);
+    CHECK(gate_result(remote_split, "deepseek4", PlacementBackend::Cuda).find("remote target shard") !=
+          std::string::npos);
+
+    BackendArgs tp = args;
+    tp.device.backend = PlacementBackend::Cuda;
+    tp.device.split_mode = TargetSplitMode::Tensor;
+    tp.device.layer_split_gpus = {0, 1};
+    tp.device.layer_split_backends = {PlacementBackend::Cuda, PlacementBackend::Cuda};
+    CHECK(gate_result(tp, "qwen35", PlacementBackend::Cuda).find("tensor-parallel") !=
+          std::string::npos);
+
+    BackendArgs cl = args;
+    cl.cluster.size = 2;
+    cl.cluster.rank = 0;
+    CHECK(gate_result(cl, "deepseek4", PlacementBackend::Hip).find("cluster") !=
+          std::string::npos);
+
+    // Empty path and non-finite scale are rejected.
+    BackendArgs empty_path = args;
+    empty_path.loras[0].path.clear();
+    CHECK(!gate_result(empty_path, "qwen35", PlacementBackend::Hip).empty());
+
+    BackendArgs nan_scale = args;
+    nan_scale.loras[0].scale = std::numeric_limits<float>::quiet_NaN();
+    CHECK(!gate_result(nan_scale, "qwen35", PlacementBackend::Hip).empty());
 }
 
 };
@@ -995,5 +1121,7 @@ TEST_CASE(FeatureGateFixture, feature_gate_suite) {
     test_deepseek41_paged_unqualified_switches();
     test_feature_gate_kvflash_requires_reading_arch();
     test_inkling2_hip_only_and_verify_width();
+    test_paged_kv_auto_pool_sizing();
     test_feature_gate_ple_requires_qwen4exp();
+    test_feature_gate_lora_by_architecture_and_placement();
 }

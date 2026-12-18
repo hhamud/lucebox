@@ -91,8 +91,8 @@ Qwen35LayerSplitDFlashTarget::Qwen35LayerSplitDFlashTarget(
       kvflash_(kvflash) {
     if (!shards_.empty()) {
         const TargetWeights & w = shards_.front().weights;
-        capture_ids_.assign(w.capture_layer_ids,
-                            w.capture_layer_ids + w.n_capture_layers);
+        capture_ids_.assign(w.capture_layer_ids.begin(),
+                            w.capture_layer_ids.begin() + w.n_capture_layers);
     }
 }
 
@@ -410,7 +410,6 @@ bool Qwen35LayerSplitDFlashTarget::verify_tree(
         return fail_precheck("visibility_size_lt_n_actual_sq");
     }
     if (committed < 0) return fail_precheck("negative_committed");
-    required_tree_slots_ = n_alloc;
 
     // Padded graph reuse is retained only behind the disabled production seam.
     // Padding is embedded as zeros and cannot enter posterior decisions.

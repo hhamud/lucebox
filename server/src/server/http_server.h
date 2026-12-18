@@ -16,6 +16,7 @@
 #include "socket_handle.h"
 #include "client_send_buffer.h"
 #include "common/model_backend.h"
+#include "common/lora_spec.h"
 #include "common/batching/paged_kv_offload.h"
 #include "common/output_constraint.h"
 #include "common/spec_acceptance.h"
@@ -126,6 +127,7 @@ struct ServerConfig {
     // slot is taken; past it a request is refused with 503 before it is
     // tokenized. Negative: no limit.
     int         queue_limit = -1;
+    int         client_stall_s = 30;     // drop a client that reads nothing for this long
     int         max_ctx     = 0;        // 0 = use backend's DevicePlacement default (8192)
     bool        enable_cors = true;
     std::string model_name  = "luce";
@@ -185,6 +187,18 @@ struct ServerConfig {
     // See docs/specs/thinking-budget.md §3 for resolution order.
     int         think_max_tokens    = 15488;  // = default_max_tokens - hard_limit_reply_budget
     int         default_max_tokens  = 16000;
+    // Maximum combined output cap admitted when a request explicitly passes
+    // max_tokens or selects a complex reasoning.effort tier (x-high / max)
+    // backed by a card's complex_problem_max_tokens (e.g. 81920 on Qwen4-35B).
+    // 0 means unset (fall back to default_max_tokens); any positive value is
+    // authoritative, including when max_ctx < default_max_tokens.
+    int         max_output_tokens_ceiling = 0;
+
+    int effective_max_output_ceiling() const {
+        return max_output_tokens_ceiling > 0
+            ? max_output_tokens_ceiling
+            : default_max_tokens;
+    }
     // Level 2 force-close (in-process, KV-continuous). When > 0 AND the
     // request opted into thinking, the backend's AR decode overrides
     // the next sampled token with `</think>` once (n_gen - committed)
@@ -214,7 +228,7 @@ struct ServerConfig {
 
     // Phase-1 budgets per `reasoning.effort` tier (spec §4.2). Selected
     // by the request parser when `reasoning.effort` is present. Each
-    // value is itself capped at `think_max_tokens` at startup.
+    // value is capped at `max_ctx - hard_limit_reply_budget` at startup.
     // Populated by server_main from the resolved model card; CLI flags
     // (--reasoning-effort-<tier>) override individual tiers.
     EffortTiers effort_tiers;
@@ -260,12 +274,17 @@ struct ServerConfig {
     // /props introspection inputs — captured at startup by server_main so
     // the /props handler doesn't need to crack open BackendArgs or env.
     // /props.kvflash: set by server_main from --kvflash; recall is on when the mode is not empty.
-    bool        kvflash_enabled     = false;
-    int         kvflash_pool_tokens = 0;       // 0 = off or "auto" (sized by the backend)
-    std::string kvflash_recall_mode;           // launch_profiles.h kvflash_recall_mode
+    bool        kvflash_enabled         = false;
+    int         kvflash_pool_tokens     = 0;       // 0 = off or "auto" (sized by the backend)
+    int         kvflash_per_slot_tokens = 0;       // resolved per-slot resident budget
+    int         kvflash_think_rewind    = 0;       // Snapshot TF-Rewind preamble tokens (0 = off)
+    int         kvflash_scorer_gpu      = -1;      // GPU running Mode 5 drafter scorer (-1 = none/target)
+    std::string kvflash_recall_mode;               // launch_profiles.h kvflash_recall_mode
     std::string arch;                  // detected model arch (qwen35/36, laguna, gemma4, ...)
     std::string model_path;            // bargs.model_path
     std::string draft_path;            // bargs.draft_path (empty if no draft)
+    std::vector<LoraAdapterSpec> loras; // active --lora adapters (empty if none)
+    std::vector<std::array<uint8_t, 20>> lora_digests; // startup SHA-1 digests from backend
     std::string ple_path;              // bargs.ple_path (empty if embedded in model shards)
     std::string tokenizer_id;          // tokenizer name from GGUF metadata (best-effort)
     std::string kv_cache_k;            // effective KV K type ("q4_0", "tq3_0", "f16", ...)
@@ -275,6 +294,8 @@ struct ServerConfig {
     int         ddtree_budget       = 0;
     bool        speculative_enabled = false;
     bool        image_input_enabled = false;
+    // Maximum images accepted in one request (--max-request-images; 0 = unlimited).
+    size_t      max_request_images  = MAX_REQUEST_IMAGES;
     bool        target_sharding     = false;
     // Prefill chunk size (bargs.chunk). Exposed at /props.runtime.chunk so
     // bench/snapshot tooling can capture the full server config — needed
@@ -317,6 +338,7 @@ struct ServerConfig {
     float       pflash_keep_ratio = 0.05f;  // fraction of tokens to keep
     std::string pflash_drafter_path;        // path to drafter GGUF (Qwen3.5-0.8B)
     int         pflash_drafter_gpu = 0;     // backend-local GPU for PFlash drafter
+    bool        pflash_drafter_off_target = false; // drafter lives on a GPU distinct from target
     bool        pflash_remote_drafter = false; // use IPC drafter for mixed backends
     RemoteDraftConfig pflash_remote;        // IPC binary/work-dir for remote PFlash drafter
     bool        pflash_skip_park = false;   // skip park/unpark for >=32GB GPUs
@@ -614,6 +636,7 @@ struct ParsedRequest {
     // A shared target, because the worker that builds the response owns a
     // copy of this request.
     std::shared_ptr<bool>     dropped_tool_call_out;
+    std::shared_ptr<std::vector<std::string>> dropped_tool_names_out;
     // Populated from SseEmitter::tool_calls() on local execution so
     // inner_chat_completion uses the emitter's exact finalized calls instead
     // of guessing completion from streamed SSE deltas.
@@ -759,6 +782,11 @@ json require_messages_array(const json & body);
 // Resolve the supported output-token aliases in precedence order. Only the
 // selected field is parsed, so malformed lower-priority aliases are ignored.
 int resolve_max_output_tokens(const json & body, int default_max_tokens);
+int resolve_max_output_tokens_ceiling(
+    int default_max_tokens, int complex_problem_max_tokens,
+    int max_ctx, bool cli_set_default_max_tokens);
+void resolve_request_max_output(
+    const json & body, const ServerConfig & config, ParsedRequest & req);
 
 // Apply request-level thinking controls and resolve the model-facing effort
 // plus the server's phase-1 budget. Kept independent of HttpServer so the
@@ -801,6 +829,11 @@ AgentTurnCacheChoice resolve_agent_turn_cache(
 const std::vector<int32_t> & ppp_tool_prefix_source(
     bool compressed, const std::vector<int32_t> & request_tokens,
     const std::vector<int32_t> & served_tokens);
+
+// Draft prefix for a stalled tool call. A JSON null or non-string function
+// name must not throw; recovery stays on the unnamed "\n<function=" stem so
+// the request can continue. Exposed so unit tests can call it directly.
+std::string build_stall_tool_prefix(const json & tools, const json & tool_choice);
 
 // Build the /props response body. Exposed (non-static) so unit tests
 // can assert on its shape without spinning up a real socket. See
@@ -897,7 +930,8 @@ private:
                                const nlohmann::ordered_json * ordered_tools = nullptr,
                                const std::string & client = {},
                                EngineLoad::Place * waiting = nullptr,
-                               InnerStreamSink * stream_sink = nullptr);
+                               InnerStreamSink * stream_sink = nullptr,
+                               std::vector<std::string> * dropped_tool_names = nullptr);
     json model_routing_status();
 
     // Worker thread: process jobs sequentially. process_job owns the
@@ -929,6 +963,14 @@ private:
         std::string pflash_failure_detail;
     };
 
+    // HTTP Unified PFlash v3 cooperates with concurrent KVFlash Mode 5:
+    // PFlash v3 scores and compresses localized prompts once on the drafter
+    // (preserving dropped spans in ViewStore for Turn-2+ recall) while
+    // Qwen35BatchEngine skips Mode 5's duplicate drafter pass on rewritten
+    // prompts and manages the KVFlash VRAM pool via GPU-K2 TF-Rewind.
+    bool http_pflash_active() const {
+        return config_.pflash && drafter_tokenizer_ != nullptr;
+    }
     // Prompt preparation keeps PFlash out of the decode path.
     PreparedPrompt prepare_prompt(const ParsedRequest & req);
     // Concurrent dense Qwen3.5 serving compresses on the scheduler's PFlash
@@ -936,8 +978,7 @@ private:
     // their paths.
     bool pflash_concurrent_serving() {
         return backend_.batch_engine() != nullptr && config_.arch == "qwen35" &&
-               config_.pflash &&
-               drafter_tokenizer_ != nullptr;
+               http_pflash_active();
     }
     std::string apply_pflash_compression(const ParsedRequest & req,
                                          PreparedPrompt & prepared);

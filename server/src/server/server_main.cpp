@@ -27,6 +27,7 @@
 #include "common/gguf_inspect.h"
 #include "gguf.h"
 #include "common/layer_split_utils.h"
+#include "common/lora.h"
 #include "common/model_capabilities.h"
 #include "common/paged_attention_config.h"
 #include "common/spark_corpus.h"
@@ -146,9 +147,17 @@ static void print_usage(const char * prog) {
         "                       Gemma and Laguna; DSpark for DeepSeek4; MTP for Qwen4Exp).\n"
         "                       Qwen4Exp auto-discovers <model repo>/MTP/mtp-*.gguf.\n"
         "  --no-draft           Disable draft model and speculative decoding (target only)\n"
+        "  --lora <path>        GGUF LoRA adapter to apply at inference time (repeatable;\n"
+        "                       qwen35/gemma4/deepseek4 single-device or layer-split, plus\n"
+        "                       single-device qwen35moe, qwen3, qwen4exp, deepseek41, inkling2)\n"
+        "  --lora-scale <float> LoRA adapter scale multiplier (default: 1.0; applies to\n"
+        "                       the preceding --lora, or as default when given before --lora)\n"
         "  --ple <path>         Standalone per-layer n-gram (engram) table GGUF (qwen4exp)\n"
-        "  --mmproj <path>      Vision projector GGUF: enables image input (Qwen3.5/3.8, Qwen4Exp, DS4V, NemoChonk)\n"
+        "  --mmproj <path>      Vision projector GGUF: enables image input (Qwen3.5/3.8/4, DS4V, NemoChonk)\n"
         "  --mmproj-device hip:N  Run the image encoder on another GPU (DS4V, NemoChonk)\n"
+        "  --max-request-images <N> Max images per request (default: 16; 0 = unlimited;\n"
+        "                       larger image-heavy requests use more encoder scratch, image\n"
+        "                       tokens, and prefill time for concurrent text streams)\n"
         "  --text-encoder <path> Qwen3.5-9B GGUF for a moss-image (text-to-image) model,\n"
         "                       served with the images API; --host, --port and\n"
         "                       --model-name apply to it\n"
@@ -210,6 +219,9 @@ static void print_usage(const char * prog) {
         "  --ds4-expert-top-k <N>\n"
         "                       Keep and renormalize the highest-ranked N routed experts\n"
         "                       (0=model default; single-device DeepSeek4 only)\n"
+        "  --verify-expert-budget <N>\n"
+        "                       Cap unique cold/streamed experts per layer during speculative\n"
+        "                       verification while keeping root tokens exact (0=off; DeepSeek4/4.1 only)\n"
         "  --expert-placement <FILE>\n"
         "                       Expert placement. DeepSeek4: per-expert owner, primary GPU,\n"
         "                       secondary GPU or streamed from the model file (JSON, see\n"
@@ -345,8 +357,8 @@ static void print_usage(const char * prog) {
         "                         Default: per model family (laguna q8_0, else q4_0)\n"
 #endif
         "  --kvflash <tokens|auto>       Enable bounded KV residency\n"
-        "  --kvflash-policy <policy>     drafter, lru, or qk (default: qk on qwen35 with --kvflash, else drafter)\n"
-        "  --kvflash-tau <N>             Drafter-policy reselect interval (default: 64)\n"
+        "  --kvflash-policy <policy>     drafter or lru (default: drafter; mode 5 PFlash v3 on qwen35)\n"
+        "  --kvflash-tau <N>             Non-qwen35 drafter-policy decode reselect interval (default: 64)\n"
         "\n"
         "PFlash (speculative prefill compression):\n"
         "  --pflash on|off|auto        Compress prompts from --prefill-threshold\n"
@@ -495,6 +507,9 @@ struct ModelOptions {
     // The model card's profile for this block (--profile or the card's
     // default); its environment is installed at load.
     std::optional<luce::server::LaunchProfile> profile;
+    bool profile_by_default = false;
+    std::vector<std::string> profile_injected_flags;
+    std::vector<std::pair<std::string, std::string>> profile_installed_env;
 
     // Track which thinking-budget tunables the operator set via CLI.
     // Those values win over the model card (spec §3.1: "Explicit CLI
@@ -570,6 +585,8 @@ static int parse_model_options(int argc, char ** argv, ModelOptions & model,
     auto & chat_codec_set = model.chat_codec_set;
     bool target_device_seen = false;
     bool target_devices_seen = false;
+    std::vector<bool> lora_scale_explicit;
+    std::optional<float> lora_default_scale;
     bargs.model_path = argv[1];
     // The disk session cache is on by default (--kv-cache-dir off disables).
     sconfig.disk_cache_dir = default_kv_cache_dir();
@@ -600,6 +617,50 @@ static int parse_model_options(int argc, char ** argv, ModelOptions & model,
         } else if (std::strcmp(argv[i], "--no-draft") == 0) {
             bargs.draft_path = std::nullopt;
             bargs.fast_rollback = false;
+        } else if (std::strcmp(argv[i], "--lora") == 0 ||
+                   std::strncmp(argv[i], "--lora=", 7) == 0) {
+            const char * value = argv[i][6] == '='
+                ? argv[i] + 7
+                : (i + 1 < argc ? argv[++i] : nullptr);
+            if (!value || value[0] == '\0') {
+                std::fprintf(stderr, "[server] --lora needs a LoRA adapter GGUF path\n");
+                return 2;
+            }
+            bargs.loras.push_back(LoraAdapterSpec{value, lora_default_scale.value_or(1.0f)});
+            lora_scale_explicit.push_back(false);
+        } else if (std::strcmp(argv[i], "--lora-scale") == 0 ||
+                   std::strncmp(argv[i], "--lora-scale=", 13) == 0) {
+            const char * value = argv[i][12] == '='
+                ? argv[i] + 13
+                : (i + 1 < argc ? argv[++i] : nullptr);
+            if (!value || value[0] == '\0') {
+                std::fprintf(stderr, "[server] --lora-scale needs a finite float value\n");
+                return 2;
+            }
+            char * end = nullptr;
+            errno = 0;
+            const float scale = std::strtof(value, &end);
+            if (errno == ERANGE || end == value || *end != '\0' || !std::isfinite(scale)) {
+                std::fprintf(stderr,
+                    "[server] --lora-scale expects a finite float, got '%s'\n", value);
+                return 2;
+            }
+            if (bargs.loras.empty()) {
+                if (lora_default_scale.has_value()) {
+                    std::fprintf(stderr,
+                        "[server] --lora-scale given more than once before --lora\n");
+                    return 2;
+                }
+                lora_default_scale = scale;
+            } else {
+                if (lora_scale_explicit.back()) {
+                    std::fprintf(stderr,
+                        "[server] --lora-scale given more than once for the same --lora adapter\n");
+                    return 2;
+                }
+                bargs.loras.back().scale = scale;
+                lora_scale_explicit.back() = true;
+            }
         } else if (std::strcmp(argv[i], "--ple") == 0) {
             if (i + 1 >= argc || argv[i + 1][0] == '\0') {
                 std::fprintf(stderr, "[server] --ple needs a per-layer embedding GGUF path\n");
@@ -619,6 +680,20 @@ static int parse_model_options(int argc, char ** argv, ModelOptions & model,
                 return 2;
             }
             bargs.mmproj_device = vision_device;
+        } else if (std::strcmp(argv[i], "--max-request-images") == 0 ||
+                   std::strncmp(argv[i], "--max-request-images=", 21) == 0) {
+            const char * value = argv[i][20] == '='
+                ? argv[i] + 21
+                : (i + 1 < argc ? argv[++i] : nullptr);
+            size_t limit = 0;
+            if (!value || !parse_max_request_images(value, limit)) {
+                std::fprintf(stderr,
+                    "[server] --max-request-images expects a nonnegative integer (0 = unlimited), got '%s'\n",
+                    value ? value : "");
+                return 2;
+            }
+            sconfig.max_request_images = limit;
+            bargs.max_request_images = limit;
         } else if (std::strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
             sconfig.port = std::atoi(argv[++i]);
         } else if (std::strcmp(argv[i], "--swap-group") == 0 && i + 1 < argc) {
@@ -740,6 +815,18 @@ static int parse_model_options(int argc, char ** argv, ModelOptions & model,
             bargs.ds4_expert_top_k = std::atoi(argv[++i]);
             if (bargs.ds4_expert_top_k < 0) {
                 std::fprintf(stderr, "[server] --ds4-expert-top-k must be non-negative\n");
+                return 2;
+            }
+        } else if (std::strcmp(argv[i], "--verify-expert-budget") == 0) {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "[server] --verify-expert-budget requires a nonnegative integer argument\n");
+                return 2;
+            }
+            const char * value = argv[++i];
+            const char * end = value + std::strlen(value);
+            const auto parsed = std::from_chars(value, end, bargs.verify_expert_budget);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || bargs.verify_expert_budget < 0) {
+                std::fprintf(stderr, "[server] --verify-expert-budget expects a nonnegative integer, got %s\n", value);
                 return 2;
             }
         } else if ((std::strcmp(argv[i], "--expert-placement") == 0 ||
@@ -1072,10 +1159,10 @@ static int parse_model_options(int argc, char ** argv, ModelOptions & model,
             model.kvflash_pool = argv[i];
         } else if (std::strcmp(argv[i], "--kvflash-policy") == 0 && i + 1 < argc) {
             ++i;
-            if (std::strcmp(argv[i], "drafter") != 0 && std::strcmp(argv[i], "lru") != 0 &&
-                std::strcmp(argv[i], "qk") != 0) {
-                std::fprintf(stderr, "--kvflash-policy expects 'drafter', 'lru', or 'qk', got '%s'\n",
-                             argv[i]);
+            if (std::strcmp(argv[i], "drafter") != 0 && std::strcmp(argv[i], "lru") != 0) {
+                std::fprintf(stderr,
+                    "--kvflash-policy expects 'drafter' or 'lru' (standalone 'qk' is retired), got '%s'\n",
+                    argv[i]);
                 return 1;
             }
             model.kvflash_policy = argv[i];
@@ -1337,6 +1424,16 @@ static int parse_model_options(int argc, char ** argv, ModelOptions & model,
             "give each model block an explicit backend:gpu\n");
         return 2;
     }
+    if (lora_default_scale.has_value() && bargs.loras.empty()) {
+        std::fprintf(stderr, "[server] --lora-scale requires --lora\n");
+        return 2;
+    }
+    if (!bargs.loras.empty() && !sconfig.pflash_upstream_base.empty()) {
+        std::fprintf(stderr,
+            "[server] --lora is incompatible with --prefill-upstream-base "
+            "(upstream forwarding does not apply local LoRA adapters)\n");
+        return 2;
+    }
     if (bargs.specla_top_k_explicit && !bargs.specla_mode) {
         std::fprintf(stderr, "[server] --specla-top-k requires --specla\n");
         return 2;
@@ -1362,10 +1459,13 @@ static int parse_model_options(int argc, char ** argv, ModelOptions & model,
             sconfig.model_name.c_str());
         return 2;
     }
-    // qwen4exp owns full per-slot caches; other concurrent engines use paging.
-    if (bargs.max_concurrency > 1 &&
-        inspect_gguf_model_info(bargs.model_path.c_str()).arch != "qwen4exp")
-        bargs.paged_attention = true;
+    // qwen4exp and inkling2 own full per-slot caches; other concurrent engines use paging.
+    if (bargs.max_concurrency > 1) {
+        const std::string conc_arch = inspect_gguf_model_info(bargs.model_path.c_str()).arch;
+        if (conc_arch != "qwen4exp" && !luce::common::arch_is_inkling2_family(conc_arch)) {
+            bargs.paged_attention = true;
+        }
+    }
     // --max-ctx auto starts from the trained context; the backend lowers it to what its devices hold.
     if (bargs.device.fit_ctx) {
         const GgufMetadata meta = read_gguf_metadata(bargs.model_path, false);
@@ -1444,37 +1544,81 @@ static double bytes_to_gib(uint64_t bytes) {
     return (double) bytes / (1024.0 * 1024.0 * 1024.0);
 }
 
-// The KV cache a model block's context needs on its GPU, with its cache-type
-// flags (already validated) as overrides; 0 when the family is not estimated.
+static int qwen4exp_kvflash_pool(const ModelOptions & model) {
+    const char * raw = !model.kvflash_pool.empty()
+        ? model.kvflash_pool.c_str()
+        : std::getenv("LUCE_KVFLASH");
+    if (!kvflash_pool_requested(raw)) return 0;
+    if (!kvflash_fixed_pool_requested(raw)) return -1;  // "auto"
+    return std::atoi(raw);
+}
+
+// The KV cache a model block's context needs on its GPU(s), with its
+// cache-type flags (already validated) as overrides; 0 when the family is not
+// estimated or when `--max-ctx auto` sizes itself to the chosen devices.
 static uint64_t model_kv_cache_bytes(const ModelOptions & model) {
+    if (model.bargs.device.fit_ctx) return 0;
+    const std::string arch = inspect_gguf_model_info(model.bargs.model_path.c_str()).arch;
     auto override_type = [](const std::string & name) {
         return name.empty() ? GGML_TYPE_COUNT : luce::parse_kv_type(name.c_str());
     };
-    return gguf_kv_cache_bytes(model.bargs.model_path, model.bargs.device.max_ctx,
-                               override_type(model.cache_type_k),
-                               override_type(model.cache_type_v));
+    GgufKvCacheOptions opts;
+    opts.cache_type_k = override_type(model.cache_type_k);
+    opts.cache_type_v = override_type(model.cache_type_v);
+    opts.max_concurrency = model.bargs.max_concurrency;
+    opts.paged_attention = model.bargs.paged_attention;
+    opts.kv_pool_tokens = model.bargs.kv_pool_tokens > 0 ? (uint64_t) model.bargs.kv_pool_tokens : 0;
+    opts.with_vision = model.bargs.mmproj_path.has_value();
+    if (arch == "qwen4exp") {
+        opts.kvflash_pool = qwen4exp_kvflash_pool(model);
+        if (opts.kvflash_pool != 0) {
+            const char * recall_env = std::getenv("LUCE_Q4_INDEXER_RECALL");
+            opts.kvflash_recall = !(recall_env && std::strcmp(recall_env, "0") == 0);
+        }
+    }
+    if (model.bargs.draft_path) opts.draft_path = *model.bargs.draft_path;
+    opts.verify_width = model.bargs.verify_width;
+    return gguf_kv_cache_bytes(model.bargs.model_path, model.bargs.device.max_ctx, opts);
 }
 
 // The placement `--target-device auto` picks for a model: availability over
 // live device state, and the architecture's multi-GPU technique. A launch
-// profile is a recipe qualified for one topology, so with one auto only picks
-// the device.
+// profile is a recipe qualified for one topology, so an explicit `--profile`
+// lets auto pick only the device.
 static AutoPlacement plan_auto_placement(const std::vector<GpuDeviceInfo> & devices,
                                          const BackendArgs & args,
-                                         uint64_t model_bytes, uint64_t kv_bytes,
+                                         const GgufModelMemory & mem, uint64_t kv_bytes,
                                          bool allow_multi_gpu,
                                          uint64_t draft_bytes = 0,
-                                         uint64_t rollback_bytes = 0) {
+                                         uint64_t rollback_bytes = 0,
+                                         int qwen4_kvflash_pool = 0) {
     const std::string arch = inspect_gguf_model_info(args.model_path.c_str()).arch;
     AutoPlacementRequest request;
-    request.model_bytes = model_bytes;
+    request.model_bytes = mem.total_bytes;
     request.kv_bytes = kv_bytes;
     request.draft_bytes = draft_bytes;
     request.rollback_bytes = rollback_bytes;
+    if (mem.has_expert_split) {
+        request.target_min_bytes =
+            arch_is_inkling2_family(arch) ? mem.total_bytes : mem.dense_bytes;
+        request.expert_min_bytes =
+            arch_is_deepseek4_family(arch) ? 0 : mem.expert_bytes;
+    }
+    // qwen4exp_backend.cpp:614,651 disables remote full-attention overflow whenever
+    // any KVFlash pool is requested (kvflash_pool_ != 0).
+    const bool qwen4_pooled = (arch == "qwen4exp") && (qwen4_kvflash_pool != 0);
+    const bool inkling2_2dsd = arch_is_inkling2_family(arch) &&
+        gguf_inkling2_uses_2dsd(args.model_path, args.draft_path.value_or(""), args.verify_width);
+    request.expert_kv_overflow =
+        (arch == "qwen4exp" && !qwen4_pooled) ||
+        (arch_is_inkling2_family(arch) && !inkling2_2dsd);
+    request.expert_can_stream = arch_is_deepseek4_family(arch) &&
+        deepseek4_can_stream_expert_parallel(
+            args.paged_attention, args.max_concurrency, mem.has_unstreamable_experts);
     request.technique = allow_multi_gpu ? auto_multi_gpu_technique(arch, args)
                                         : MultiGpuTechnique::None;
     request.can_offload = arch_has_expert_offload(arch);
-    request.paged_expert_parallel = args.paged_attention;
+    request.paged_expert_parallel = arch_is_deepseek4_family(arch) && args.paged_attention;
     return choose_auto_placement(devices, request);
 }
 
@@ -1526,17 +1670,28 @@ static void auto_drafter_bytes(const ModelOptions & model,
         /*specla=*/args.specla_mode && args.fast_rollback && !kvflash);
 }
 
+// Forward declaration: resolve_auto_target_device may roll back an auto-applied
+// multi-GPU default profile's environment defaults on single-GPU fallback.
+static std::set<std::string> & installed_env_defaults();
+
 // --target-device auto: bind the model block to the placement the policy picks.
 static bool resolve_auto_target_device(ModelOptions & model) {
     const std::vector<GpuDeviceInfo> devices = enumerate_gpu_devices(/*query_free=*/true);
-    const uint64_t model_bytes = gguf_model_bytes(model.bargs.model_path);
-    if (model_bytes == 0) {
+    GgufModelMemory mem = gguf_model_memory(
+        model.bargs.model_path, /*allow_missing_extra_shards=*/model.bargs.ple_path.has_value());
+    if (mem.total_bytes == 0) {
         std::fprintf(stderr, "[server] --target-device auto: cannot read model %s\n",
                      model.bargs.model_path.c_str());
         return false;
     }
-    // One sequence at --max-ctx must fit; paged serving sizes its pool from
-    // whatever memory is left.
+    const uint64_t lora_bytes = estimate_lora_adapters_bytes(model.bargs.loras);
+    mem.total_bytes = sat_add_u64(mem.total_bytes, lora_bytes);
+    if (mem.has_expert_split) {
+        mem.dense_bytes = sat_add_u64(mem.dense_bytes, lora_bytes);
+    }
+    const uint64_t model_bytes = mem.total_bytes;
+    // One sequence at --max-ctx must fit (or all slots for full-cache models);
+    // paged serving and `--max-ctx auto` size themselves from remaining memory.
     const uint64_t kv_bytes = model_kv_cache_bytes(model);
     for (const GpuDeviceInfo & device : devices) {
         std::fprintf(stderr,
@@ -1547,18 +1702,31 @@ static bool resolve_auto_target_device(ModelOptions & model) {
     }
     uint64_t draft_bytes = 0, rollback_bytes = 0;
     auto_drafter_bytes(model, draft_bytes, rollback_bytes);
+    const bool allow_multi_gpu = !model.profile || model.profile_by_default;
     const AutoPlacement placement = plan_auto_placement(
-        devices, model.bargs, model_bytes, kv_bytes,
-        /*allow_multi_gpu=*/!model.profile, draft_bytes, rollback_bytes);
+        devices, model.bargs, mem, kv_bytes,
+        allow_multi_gpu, draft_bytes, rollback_bytes, qwen4exp_kvflash_pool(model));
     if (placement.gpus.empty()) {
-        std::fprintf(stderr, "[server] --target-device auto: %s (%.1f GiB model + %.1f GiB KV)\n",
-                     placement.reason.c_str(), bytes_to_gib(model_bytes), bytes_to_gib(kv_bytes));
+        if (mem.has_expert_split) {
+            std::fprintf(stderr,
+                "[server] --target-device auto: %s (%.1f GiB model [%.1f GiB dense + %.1f GiB experts] + %.1f GiB KV)\n",
+                placement.reason.c_str(), bytes_to_gib(model_bytes),
+                bytes_to_gib(mem.dense_bytes), bytes_to_gib(mem.expert_bytes),
+                bytes_to_gib(kv_bytes));
+        } else {
+            std::fprintf(stderr, "[server] --target-device auto: %s (%.1f GiB model + %.1f GiB KV)\n",
+                         placement.reason.c_str(), bytes_to_gib(model_bytes), bytes_to_gib(kv_bytes));
+        }
         return false;
     }
     DevicePlacement & target = model.bargs.device;
     const PlacementBackend backend = compiled_placement_backend();
     target.backend = backend;
     target.gpu = placement.gpus[0];
+    auto profile_injected = [&](const char * flag) {
+        return std::any_of(model.profile_injected_flags.begin(), model.profile_injected_flags.end(),
+            [&](const std::string & f) { return luce::server::launch_flags_overlap(f, flag); });
+    };
     if (placement.technique == MultiGpuTechnique::LayerSplit) {
         target.split_mode = TargetSplitMode::Layer;
         target.layer_split_gpus = placement.gpus;
@@ -1569,14 +1737,56 @@ static bool resolve_auto_target_device(ModelOptions & model) {
         expert.backend = backend;
         expert.gpu = placement.gpus[1];
         model.expert_device = expert;
+        model.bargs.expert_device = expert;
         // The routed-expert join copies between the two GPUs every layer.
         target.peer_access = true;
+    } else if (model.profile && model.profile_by_default &&
+               luce::server::profile_is_multi_gpu(*model.profile)) {
+        // An auto-applied multi-GPU default profile (e.g. ds41-halo) must not
+        // stay active when auto falls back to a single GPU (e.g. GPU 0 busy).
+        // Only undo flags and env defaults that the profile actually injected,
+        // preserving any explicit CLI or environment overrides.
+        std::fprintf(stderr,
+            "[server] --target-device auto: single-GPU placement; ignoring default profile %s%s\n",
+            model.profile->name.c_str(),
+            model.profile_installed_env.empty() ? "" : " and rolling back its environment defaults");
+        if (profile_injected("--expert-placement"))      model.bargs.expert_placement.clear();
+        if (profile_injected("--ds4-router-bias"))       model.bargs.ds4_router_bias.clear();
+        if (profile_injected("--ds4-protected-experts")) model.bargs.ds4_protected_experts.clear();
+        if (profile_injected("--peer-access"))           target.peer_access = false;
+        for (const auto & [env_name, env_val] : model.profile_installed_env) {
+            const char * cur = std::getenv(env_name.c_str());
+            if (cur && env_val == cur) {
+                unset_environment_variable(env_name.c_str());
+            }
+            installed_env_defaults().erase(env_name);
+        }
+        model.profile_installed_env.clear();
+        model.profile.reset();
+    }
+    std::string split_detail;
+    if (placement.technique == MultiGpuTechnique::ExpertParallel &&
+        placement.gpus.size() >= 2 && mem.has_expert_split) {
+        auto free_for = [&](int idx) -> uint64_t {
+            for (const GpuDeviceInfo & d : devices) {
+                if (d.index == idx) return auto_device_capacity(d);
+            }
+            return 0;
+        };
+        const char * bname = placement_backend_name(backend);
+        char buf[256];
+        std::snprintf(buf, sizeof(buf),
+            " (dense %.1f GiB, experts %.1f GiB; target %s:%d %.1f GiB free, expert %s:%d %.1f GiB free)",
+            bytes_to_gib(mem.dense_bytes), bytes_to_gib(mem.expert_bytes),
+            bname, placement.gpus[0], bytes_to_gib(free_for(placement.gpus[0])),
+            bname, placement.gpus[1], bytes_to_gib(free_for(placement.gpus[1])));
+        split_detail = buf;
     }
     std::fprintf(stderr,
-        "[server] --target-device auto: %s on %s for a %.1f GiB model + %.1f GiB KV at %d tokens: %s\n",
+        "[server] --target-device auto: %s on %s for a %.1f GiB model + %.1f GiB KV at %d tokens%s: %s\n",
         multi_gpu_technique_name(placement.technique), auto_placement_devices(placement).c_str(),
         bytes_to_gib(model_bytes), bytes_to_gib(kv_bytes), target.max_ctx,
-        placement.reason.c_str());
+        split_detail.c_str(), placement.reason.c_str());
     if (placement.draft_gpu >= 0) {
         // An explicit placement from here on: resolve_draft_placement() keeps it.
         model.bargs.draft_device.backend = backend;
@@ -1599,7 +1809,7 @@ static void print_target_device_hint(const std::string & model_path,
                                      uint64_t kv_bytes) {
     if (target.is_multi_device()) return;
     const std::vector<GpuDeviceInfo> devices = enumerate_gpu_devices();
-    const uint64_t model_bytes = gguf_model_bytes(model_path);
+    const uint64_t model_bytes = gguf_model_memory(model_path).total_bytes;
     if (devices.size() < 2 || model_bytes == 0) return;
     if (target.gpu < 0 || (size_t) target.gpu >= devices.size()) return;
     const GpuDeviceInfo & current = devices[(size_t) target.gpu];
@@ -1627,7 +1837,7 @@ static bool apply_expert_device(const DevicePlacement & expert,
     const bool qwen4exp = plan.arch() == "qwen4exp";
     const bool inkling2 = luce::common::arch_is_inkling2_family(plan.arch());
     const bool nemochonk = plan.arch() == "nemochonk";
-    if (!luce::common::arch_is_deepseek4_family(plan.arch()) && !qwen4exp && !inkling2 && !nemochonk) {
+    if (!luce::common::arch_supports_expert_parallel(plan.arch())) {
         std::fprintf(stderr,
             "[server] --expert-device is only valid for DeepSeek V4 / V4.1, Qwen3.8-Flash-Next, Inkling 2, and NemoChonk models "
             "(detected '%s')\n",
@@ -1667,9 +1877,11 @@ static std::set<std::string> & installed_env_defaults() {
 // Install a set of environment defaults. Variables that are already set keep
 // their value, and the log names the ones the operator set.
 // `leave_out` (optional) names defaults this launch must not install.
+// `installed_out` (optional) records the names newly installed by this call.
 static void apply_env_defaults(const std::string & owner,
                                const std::vector<luce::server::LaunchProfileEnv> & defaults,
-                               bool (*leave_out)(std::string_view) = nullptr) {
+                               bool (*leave_out)(std::string_view) = nullptr,
+                               std::vector<std::pair<std::string, std::string>> * installed_out = nullptr) {
     if (defaults.empty()) return;
     int applied = 0;
     std::string kept_env, left_out;
@@ -1686,6 +1898,7 @@ static void apply_env_defaults(const std::string & owner,
         }
         set_environment_variable(env.name.c_str(), env.value.c_str(), false);
         installed_env_defaults().insert(env.name);
+        if (installed_out) installed_out->emplace_back(env.name, env.value);
         ++applied;
     }
     std::fprintf(stderr, "[server] %s: %d environment defaults applied%s%s%s%s\n",
@@ -1699,9 +1912,11 @@ static void apply_env_defaults(const std::string & owner,
 // Paged DeepSeek V4.1 serving is qualified with the default expert-owner
 // kernels only: the profile's TP switches stay out under --paged-attention.
 static void apply_launch_profile_env(const luce::server::LaunchProfile & profile,
-                                     bool paged_deepseek41) {
+                                     bool paged_deepseek41,
+                                     std::vector<std::pair<std::string, std::string>> * installed_out = nullptr) {
     apply_env_defaults(std::string("profile ") + profile.name, profile.env,
-                       paged_deepseek41 ? &luce::common::deepseek41_paged_unqualified_env : nullptr);
+                       paged_deepseek41 ? &luce::common::deepseek41_paged_unqualified_env : nullptr,
+                       installed_out);
 }
 
 static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_model) {
@@ -1709,29 +1924,52 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
     if (model.bargs.cluster.enabled()) {
         apply_env_defaults("cluster mode", luce::server::cluster_launch_env());
     }
+    // Install profile environment before the first HIP/CUDA runtime call
+    // (including enumerate_gpu_devices in resolve_auto_target_device) so
+    // runtime-init flags such as GPU_MAX_HW_QUEUES and HSA_FORCE_FINE_GRAIN_PCIE
+    // take effect. Multi-GPU default profiles roll these back on single-GPU fallback.
     if (model.profile) {
         const bool paged_deepseek41 = model.bargs.paged_attention &&
             inspect_gguf_model_info(model.bargs.model_path.c_str()).arch == "deepseek41";
-        apply_launch_profile_env(*model.profile, paged_deepseek41);
+        apply_launch_profile_env(*model.profile, paged_deepseek41, &model.profile_installed_env);
     }
     if (!model.adaptive_experts_tau.empty())
         set_environment_variable("LUCE_ADAPTIVE_K_TAU", model.adaptive_experts_tau.c_str(), false);
-    // The shipped KVFlash recall settings come first, so an explicit
-    // --kvflash-policy below still replaces the policy default.
+    // Apply shipped KVFlash recall defaults first, then CLI overrides, and
+    // render the startup banner from the final resolved configuration.
     if (!model.kvflash_pool.empty()) {
         const std::string arch = inspect_gguf_model_info(model.bargs.model_path.c_str()).arch;
-        std::fprintf(stderr, "[kvflash] %s\n", luce::server::kvflash_recall_banner(arch, [](const char * k) {
+        const bool preselect_from_env = [] {
+            const char * v = std::getenv("LUCE_KVFLASH_PREFILL_RESELECT");
+            return v != nullptr && *v != '\0';
+        }();
+        if (preselect_from_env) {
+            const std::string refusal = luce::common::kvflash_retired_reselect_refusal(
+                std::getenv("LUCE_KVFLASH_PREFILL_RESELECT"));
+            if (!refusal.empty()) {
+                std::fprintf(stderr, "[kvflash] %s\n", refusal.c_str());
+                return 2;
+            }
+        }
+        apply_env_defaults("KVFlash recall", luce::server::kvflash_recall_env(arch));
+        set_environment_variable("LUCE_KVFLASH", model.kvflash_pool.c_str(), true);
+        if (!model.kvflash_policy.empty())
+            set_environment_variable("LUCE_KVFLASH_POLICY", model.kvflash_policy.c_str(), true);
+        if (!model.kvflash_tau.empty())
+            set_environment_variable("LUCE_KVFLASH_TAU", model.kvflash_tau.c_str(), true);
+        std::fprintf(stderr, "[kvflash] %s\n", luce::server::kvflash_recall_banner(arch, [&](const char * k) {
+            if (!preselect_from_env && std::strcmp(k, "LUCE_KVFLASH_PREFILL_RESELECT") == 0) {
+                return std::string();
+            }
             const char * v = std::getenv(k);
             return std::string(v ? v : "");
-        }).c_str());
-        apply_env_defaults("KVFlash recall", luce::server::kvflash_recall_env(arch));
+        }, /*concurrent=*/model.bargs.max_concurrency > 1).c_str());
+    } else {
+        if (!model.kvflash_policy.empty())
+            set_environment_variable("LUCE_KVFLASH_POLICY", model.kvflash_policy.c_str(), true);
+        if (!model.kvflash_tau.empty())
+            set_environment_variable("LUCE_KVFLASH_TAU", model.kvflash_tau.c_str(), true);
     }
-    if (!model.kvflash_pool.empty())
-        set_environment_variable("LUCE_KVFLASH", model.kvflash_pool.c_str(), true);
-    if (!model.kvflash_policy.empty())
-        set_environment_variable("LUCE_KVFLASH_POLICY", model.kvflash_policy.c_str(), true);
-    if (!model.kvflash_tau.empty())
-        set_environment_variable("LUCE_KVFLASH_TAU", model.kvflash_tau.c_str(), true);
     // /props.kvflash reads the variables the backend reads, once the flags above have set them.
     if (const char * pool = std::getenv("LUCE_KVFLASH"); pool && *pool) {
         const auto env = [](const char * k) { const char * v = std::getenv(k); return std::string(v ? v : ""); };
@@ -1739,17 +1977,43 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
         model.sconfig.kvflash_pool_tokens = std::max(0, std::atoi(pool));  // 0: "auto", sized at load
         model.sconfig.kvflash_recall_mode = luce::server::kvflash_recall_mode(
             inspect_gguf_model_info(model.bargs.model_path.c_str()).arch, env("LUCE_KVFLASH_PREFILL_RESELECT"),
-            env("LUCE_KVFLASH_POLICY"), env("LUCE_KVFLASH_RESELECT_SCORER"));
+            env("LUCE_KVFLASH_POLICY"));
     }
     // KVFlash can use this drafter even when prefill compression is off.
     if (!model.sconfig.pflash_drafter_path.empty())
         set_environment_variable("LUCE_KVFLASH_DRAFTER", model.sconfig.pflash_drafter_path.c_str(), true);
+    if (model.pflash_drafter_device && model.pflash_drafter_device->gpu >= 0) {
+        model.bargs.kvflash_drafter_gpu = model.pflash_drafter_device->gpu;
+    }
     auto & bargs = model.bargs;
     auto & sconfig = model.sconfig;
     if (const char * refusal = pflash_drafter_device_refusal(
             bargs.device, model.target_device_auto, model.pflash_drafter_device)) {
         std::fprintf(stderr, "[server] --prefill-drafter-device %s\n", refusal);
         return 2;
+    }
+    if (!sconfig.pflash && sconfig.kvflash_enabled && !sconfig.pflash_drafter_path.empty() &&
+        model.pflash_comps.complete()) {
+        // KVFlash Mode 5 can use the four PFlash v3 assets even when prefill compression is off.
+        std::string gguf_err;
+        if (luce::common::validate_pflash_component_ggufs(
+                sconfig.pflash_drafter_path, model.pflash_comps.scoring_head,
+                model.pflash_comps.segment_probe, model.pflash_comps.request_probe,
+                model.pflash_comps.seg_reranker, gguf_err)) {
+            const auto release_env = luce::server::pflash_release_env(model.pflash_comps);
+            if (!release_env.empty()) {
+                apply_env_defaults("KVFlash PFlash assets", release_env);
+            }
+        } else if (sconfig.kvflash_recall_mode == "prefill-reselect=5") {
+            std::fprintf(stderr,
+                "[server] KVFlash mode 5: PFlash GGUF contract check failed (%s)\n",
+                gguf_err.c_str());
+            return 2;
+        } else {
+            std::fprintf(stderr,
+                "[server] KVFlash PFlash assets skipped: GGUF contract check failed (%s)\n",
+                gguf_err.c_str());
+        }
     }
     if (sconfig.pflash) {
         const bool drafter_beside_target = pflash_drafter_beside_target(
@@ -1940,6 +2204,10 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
         sconfig.prefill_cache_cap = 0;
         sconfig.disk_cache_dir.clear();
         sconfig.disk_cache_policy.mode = DiskPrefixCacheMode::Off;
+        // The other ranks wait while rank 0 sends to its client: it drops one
+        // that stops reading before they give up on rank 0 (the fast reduce's
+        // watchdog at 15 s, a worker's wait for the next decision at 30 s).
+        sconfig.client_stall_s = 10;
         const int n_env = luce::cluster::export_rccl_environment(cluster_cfg);
         std::fprintf(stderr,
             "cluster: rank %d/%d head=%s:%d iface=%s hca=%s placement=%s "
@@ -2101,6 +2369,20 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
             backend_placement.remote_draft,
             sconfig.pflash);
     sconfig.pflash_drafter_gpu = pflash_placement.drafter_gpu;
+    if (!pflash_placement.remote_drafter && pflash_placement.drafter_gpu >= 0 &&
+        !sconfig.pflash_drafter_path.empty() && bargs.kvflash_drafter_gpu < 0) {
+        bargs.kvflash_drafter_gpu = pflash_placement.drafter_gpu;
+    }
+    {
+        const std::vector<int> target_gpus = backend_placement.target.is_multi_device()
+            ? backend_placement.target.layer_split_gpus
+            : std::vector<int>{backend_placement.target.gpu};
+        sconfig.pflash_drafter_off_target =
+            !pflash_placement.remote_drafter &&
+            pflash_placement.drafter_gpu >= 0 &&
+            std::find(target_gpus.begin(), target_gpus.end(),
+                      pflash_placement.drafter_gpu) == target_gpus.end();
+    }
     sconfig.pflash_remote_drafter = pflash_placement.remote_drafter;
     sconfig.pflash_remote = pflash_placement.remote;
     if (sconfig.pflash_remote_drafter && backend_execution.max_concurrency > 1 &&
@@ -2269,6 +2551,20 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
         }
         return 1;
     }
+    if (const auto ks = backend_owner->kvflash_status(); ks.active) {
+        sconfig.kvflash_enabled = true;
+        sconfig.kvflash_pool_tokens = ks.pool_tokens;
+        sconfig.kvflash_per_slot_tokens = ks.per_slot_tokens;
+        sconfig.kvflash_think_rewind = ks.think_rewind;
+        sconfig.kvflash_scorer_gpu = ks.scorer_gpu;
+        if (ks.mode > 0) {
+            sconfig.kvflash_recall_mode = "prefill-reselect=" + std::to_string(ks.mode);
+        }
+    } else if (arch == "qwen35" && !backend_placement.target.is_layer_split()) {
+        sconfig.kvflash_enabled = false;
+        sconfig.kvflash_pool_tokens = 0;
+        sconfig.kvflash_per_slot_tokens = 0;
+    }
     if (cluster_cfg.is_worker()) {
         // Ranks >= 1 serve no HTTP: they replay what rank 0 broadcasts.
         return luce::cluster::run_cluster_worker(cluster_cfg, std::move(backend_owner),
@@ -2430,10 +2726,10 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
     // This is intentionally *not* clamped to think_max_tokens / default_
     // max_tokens: effort tiers are phase-1 budgets, and the card's
     // complex_problem_max_tokens can legitimately exceed default_max_tokens
-    // (Qwen3.6's card says max=81408 with default=32768). A request that
-    // wants to use such a tier must also pass an explicit max_tokens large
-    // enough to cover it (see spec §4.4); the request parser narrows the
-    // effective phase-1 cap when max_tokens is smaller.
+    // (Qwen4-35B's card has max=73728 / complex=81920 with default=32768).
+    // Requests selecting x-high/max without an explicit max_tokens expand up
+    // to max_output_tokens_ceiling, while explicit smaller max_tokens narrow
+    // the effective phase-1 cap (see spec §4.4).
     const int tier_ceiling = std::max(0,
         sconfig.max_ctx - sconfig.hard_limit_reply_budget);
     std::fprintf(stderr,
@@ -2454,6 +2750,17 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
     clamp_tier("high",   sconfig.effort_tiers.high);
     clamp_tier("x-high", sconfig.effort_tiers.x_high);
     clamp_tier("max",    sconfig.effort_tiers.max);
+
+    // Combined output ceiling for request max_tokens clamping (spec §4.4):
+    // when using the model card's default_max_tokens, admit up to the card's
+    // complex_problem_max_tokens (bounded by max_ctx) so x-high/max tiers work
+    // without overriding --default-max-tokens. Explicit CLI --default-max-tokens
+    // (or --max-tokens) always stays a strict ceiling.
+    sconfig.max_output_tokens_ceiling = resolve_max_output_tokens_ceiling(
+        sconfig.default_max_tokens,
+        card.complex_problem_max_tokens,
+        sconfig.max_ctx,
+        cli_set.default_max_tokens);
 
     // Spark day-one bootstrap: --spark with no profile yet -> warm the placement
     // from local agent history (Claude Code + Codex) before serving so the first
@@ -2508,6 +2815,11 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
         backend_speculation.draft_path
             ? backend_speculation.draft_path->c_str()
             : "(none)");
+    for (size_t li = 0; li < backend_model.loras.size(); ++li) {
+        std::fprintf(stderr, "[server] │  lora[%zu]         = %s (scale=%.4g)\n",
+                     li, backend_model.loras[li].path.c_str(),
+                     backend_model.loras[li].scale);
+    }
     std::fprintf(stderr, "[server] │  model_name      = %s\n", sconfig.model_name.c_str());
     std::fprintf(stderr, "[server] │  max_ctx         = %d\n", sconfig.max_ctx);
     // max_tokens default for requests that omit the field. The request
@@ -2582,6 +2894,14 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
                  sconfig.admission_coalesce_ms);
     std::fprintf(stderr, "[server] │  prefix_wait_min = %d tokens\n",
                  sconfig.shared_prefix_wait_min_tokens);
+    if (backend->supports_images()) {
+        if (sconfig.max_request_images == 0) {
+            std::fprintf(stderr, "[server] │  max_req_images  = unlimited\n");
+        } else {
+            std::fprintf(stderr, "[server] │  max_req_images  = %zu\n",
+                         sconfig.max_request_images);
+        }
+    }
     if (arch_is_deepseek4_family(arch)) {
         std::fprintf(stderr, "[server] │  ds4_fused      = %s\n",
                      backend_execution.fused_decode ? "ON" : "off");
@@ -2592,6 +2912,10 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
                          backend_execution.expert_top_k);
         } else {
             std::fprintf(stderr, "[server] │  ds4_expert_topk= model default\n");
+        }
+        if (backend_execution.verify_expert_budget > 0) {
+            std::fprintf(stderr, "[server] │  verify_exp_cap = %d\n",
+                         backend_execution.verify_expert_budget);
         }
         std::fprintf(stderr, "[server] │  ds4_prefill     = %s\n",
                      prefill_attention_mode_name(
@@ -2694,6 +3018,8 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
     sconfig.arch         = arch;
     sconfig.model_path   = backend_model.path;
     sconfig.draft_path   = backend_speculation.draft_path.value_or("");
+    sconfig.loras        = backend_model.loras;
+    sconfig.lora_digests = backend->lora_content_digests();
     const std::string resolved_ple = backend->effective_ple_path();
     sconfig.ple_path     = (!resolved_ple.empty() && resolved_ple != sconfig.model_path)
         ? resolved_ple : backend_model.ple_path.value_or("");
@@ -2891,7 +3217,8 @@ static int list_devices(const char * model_path) {
     }
     if (!model_path) return devices.empty() ? 1 : 0;
 
-    const uint64_t model_bytes = gguf_model_bytes(model_path);
+    const GgufModelMemory mem = gguf_model_memory(model_path);
+    const uint64_t model_bytes = mem.total_bytes;
     if (model_bytes == 0) {
         std::fprintf(stderr, "[server] cannot read model %s\n", model_path);
         return 1;
@@ -2916,7 +3243,7 @@ static int list_devices(const char * model_path) {
     BackendArgs args;
     args.model_path = model_path;
     const AutoPlacement placement = plan_auto_placement(
-        devices, args, model_bytes, kv_bytes, /*allow_multi_gpu=*/true);
+        devices, args, mem, kv_bytes, /*allow_multi_gpu=*/true);
     if (placement.gpus.empty()) {
         std::printf("auto none reason=%s\n", placement.reason.c_str());
         return 1;
@@ -2962,8 +3289,12 @@ static std::string resolve_profile_data_path(const std::string & rel, const char
 static bool expand_launch_profile(std::vector<char *> & block,
                                   std::vector<std::unique_ptr<std::string>> & storage,
                                   bool load_balancing, bool single_model,
-                                  std::optional<luce::server::LaunchProfile> & profile) {
+                                  std::optional<luce::server::LaunchProfile> & profile,
+                                  bool & profile_by_default,
+                                  std::vector<std::string> & injected_flags) {
     profile.reset();
+    profile_by_default = false;
+    injected_flags.clear();
     std::vector<char *> kept;
     const char * requested = nullptr;
     for (size_t i = 0; i < block.size(); ++i) {
@@ -3046,13 +3377,18 @@ static bool expand_launch_profile(std::vector<char *> & block,
                      luce::server::visible_gpus_text(gpus).c_str());
     }
 
+    profile_by_default = by_default;
     const std::vector<std::string> given(kept.begin() + 1, kept.end());
-    const std::vector<std::string> args = luce::server::launch_profile_args(*profile, given, dropped);
+    const std::vector<std::string> args =
+        luce::server::launch_profile_args(*profile, given, dropped, by_default);
     std::vector<char *> expanded(kept.begin(), kept.end());
     const size_t insert_at = has_model ? 2 : 1;
     std::vector<char *> inserted;
     std::string shown, left_out;
     for (const std::string & arg : args) {
+        if (arg.rfind("--", 0) == 0) {
+            injected_flags.push_back(std::string(luce::server::launch_flag_name(arg)));
+        }
         const bool data = arg.rfind("share/", 0) == 0;
         storage.push_back(std::make_unique<std::string>(
             data ? resolve_profile_data_path(arg, kept.empty() ? nullptr : kept[0]) : arg));
@@ -3183,11 +3519,16 @@ int main(int argc, char ** argv) {
     // Profile tokens are referenced by model_args for the process lifetime.
     static std::vector<std::unique_ptr<std::string>> profile_storage;
     std::vector<std::optional<luce::server::LaunchProfile>> profiles(model_args.size());
+    std::vector<bool> profile_by_default(model_args.size(), false);
+    std::vector<std::vector<std::string>> profile_injected_flags(model_args.size());
     for (size_t m = 0; m < model_args.size(); ++m) {
+        bool by_default = false;
         if (!expand_launch_profile(model_args[m], profile_storage, load_balancing,
-                                   /*single_model=*/!multi_model, profiles[m])) {
+                                   /*single_model=*/!multi_model, profiles[m], by_default,
+                                   profile_injected_flags[m])) {
             return 2;
         }
+        profile_by_default[m] = by_default;
     }
     std::vector<ModelOptions> options(model_args.size());
     std::set<std::string> names;
@@ -3202,6 +3543,8 @@ int main(int argc, char ** argv) {
             return ret;
         }
         options[m].profile = std::move(profiles[m]);
+        options[m].profile_by_default = profile_by_default[m];
+        options[m].profile_injected_flags = std::move(profile_injected_flags[m]);
         const auto & name = options[m].sconfig.model_name;
         if (load_balancing && (name.empty() || name == "auto" || !names.insert(name).second)) {
             std::fprintf(stderr, "[server] model block %zu: --model-name must be unique, nonempty and different from auto (got '%s')\n", m + 1, name.c_str());
@@ -3293,23 +3636,35 @@ int main(int argc, char ** argv) {
             std::fprintf(stderr, "[server] swap group: %s\n", error.c_str());
             return 1;
         }
-        std::vector<int> gpus;
-        auto add = [&gpus](const DevicePlacement & d) {
+        std::vector<int> exclusive_gpus;
+        std::vector<int> drafter_gpus;
+        auto add_to = [](std::vector<int> & dst, const DevicePlacement & d) {
             const std::vector<int> ids = d.is_multi_device() ? d.layer_split_gpus : std::vector<int>{d.gpu};
             for (int g : ids) {
-                if (std::find(gpus.begin(), gpus.end(), g) == gpus.end()) gpus.push_back(g);
+                if (std::find(dst.begin(), dst.end(), g) == dst.end()) dst.push_back(g);
             }
         };
-        add(option.bargs.device);
-        if (option.draft_device_set) add(option.bargs.draft_device);
-        if (option.bargs.expert_device) add(*option.bargs.expert_device);
-        if (option.bargs.mmproj_device) add(*option.bargs.mmproj_device);
-        if (option.pflash_drafter_device) add(*option.pflash_drafter_device);
+        add_to(exclusive_gpus, option.bargs.device);
+        if (option.draft_device_set) add_to(exclusive_gpus, option.bargs.draft_device);
+        if (option.bargs.expert_device) add_to(exclusive_gpus, *option.bargs.expert_device);
+        if (option.bargs.mmproj_device) add_to(exclusive_gpus, *option.bargs.mmproj_device);
+        if (option.pflash_drafter_device) add_to(drafter_gpus, *option.pflash_drafter_device);
         for (const luce::server::SwapMember & peer : swap_group->peers()) {
-            const std::vector<int> overlap = luce::server::gpu_overlap(peer.held(), gpus);
+            // Do not evict a peer's keepable tier (e.g. Flash-Next's 72 GiB UMA
+            // experts on hip:1) solely for a small off-target PFlash drafter.
+            std::vector<int> needed = exclusive_gpus;
+            for (int g : drafter_gpus) {
+                if (std::find(peer.keepable.begin(), peer.keepable.end(), g) == peer.keepable.end() &&
+                    std::find(needed.begin(), needed.end(), g) == needed.end()) {
+                    needed.push_back(g);
+                }
+            }
+            const std::vector<int> overlap = luce::server::gpu_overlap(peer.held(), needed);
             if (overlap.empty()) continue;
-            std::fprintf(stderr, "[swap] asking %s (port %d) to release its GPUs before loading\n",
+            std::fprintf(stderr, "[swap] asking %s (port %d) to release GPU",
                          peer.model.c_str(), peer.port);
+            for (int g : overlap) std::fprintf(stderr, " %d", g);
+            std::fprintf(stderr, " before loading\n");
             if (!luce::server::SwapGroup::ask_release(peer, overlap, luce::server::kSwapReleaseTimeoutS, error)) {
                 std::fprintf(stderr, "[server] swap group: %s\n", error.c_str());
                 return 1;

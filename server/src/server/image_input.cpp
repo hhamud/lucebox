@@ -177,7 +177,7 @@ bool extract_chat_images(const nlohmann::json & messages, std::string_view place
                 require(type != "image" && type != "input_image", "use image_url content parts for images");
                 if (type != "image_url") continue;
                 require(message.value("role", std::string("user")) == "user", "images are supported only in user messages");
-                require(collected.size() < limits.image_count, "too many images in request");
+                require(!exceeds_request_image_limit(collected.size() + 1, limits.image_count), "too many images in request");
                 require(part.contains("image_url") && part["image_url"].is_object() &&
                         part["image_url"].contains("url") && part["image_url"]["url"].is_string(),
                         "image_url must contain a string url");

@@ -13,6 +13,7 @@
 #include "pflash_types.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <functional>
@@ -168,6 +169,9 @@ struct ModelBackend {
     virtual int prefill_chunk_size() const { return 0; }
     // File backing the external/shard PLE table when distinct from model_path (qwen4exp).
     virtual std::string effective_ple_path() const { return {}; }
+    // Full-file SHA-1 digests pinned when LoRA adapters were loaded at startup
+    // (in CLI spec order), reused by HTTP disk-cache salting without reopening.
+    virtual std::vector<std::array<uint8_t, 20>> lora_content_digests() const { return {}; }
     // The context one sequence can hold, from a backend that can fit it to
     // its devices (DevicePlacement::fit_ctx); 0 from one that cannot.
     virtual int context_limit() const { return 0; }
@@ -254,6 +258,16 @@ struct ModelBackend {
     // The engine is owned by the backend; the returned pointer is borrowed
     // and stays valid until shutdown().
     virtual BatchEngine * batch_engine() { return nullptr; }
+
+    struct KvFlashStatus {
+        bool active = false;
+        int  per_slot_tokens = 0;
+        int  pool_tokens = 0;
+        int  mode = 0;
+        int  think_rewind = 0;
+        int  scorer_gpu = -1;
+    };
+    virtual KvFlashStatus kvflash_status() const { return {}; }
 
     // ── Snapshots ────────────────────────────────────────────────────
     // Snapshots are right-sized to cur_pos and live in system RAM on

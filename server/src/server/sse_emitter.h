@@ -184,6 +184,9 @@ public:
     // could not read), so the text was dropped instead of sent as content.
     bool dropped_tool_call() const { return dropped_tool_call_; }
 
+    // Valid tool names dropped because they were not declared in `tools_`.
+    const std::vector<std::string> & dropped_tool_names() const { return dropped_tool_names_; }
+
     // Get the reasoning text (after emit_finish).
     const std::string & reasoning_text() const { return reasoning_text_; }
 
@@ -328,6 +331,7 @@ private:
     std::string  think_close_marker_;
     bool         tool_from_reasoning_ = false;
     bool         tool_buffer_in_reasoning_ = false;
+    size_t       reasoning_think_close_pos_ = std::string::npos;
     bool         suppress_undeclared_tool_protocol_ = false;
     bool         suppress_inkling_tool_ = false;
     bool         inkling_header_ = false;
@@ -341,6 +345,7 @@ private:
     std::string  tool_buffer_;      // accumulated tool text
     bool         tool_buffer_fallback_to_content_ = false;
     bool         dropped_tool_call_ = false;
+    std::vector<std::string> dropped_tool_names_;
     std::string  accumulated_content_;
     std::string  accumulated_raw_;  // all raw text for tool memory
     std::string  reasoning_text_;

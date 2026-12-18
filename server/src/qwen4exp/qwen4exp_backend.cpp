@@ -4,11 +4,9 @@
 #include "qwen4exp_recall.h"
 #include "qwen35/qwen35_image_request.h"
 
-#include "common/image_prompt.h"
-#include "common/vision/image_decode.h"
-
 #include "common/batching/moe_batch_policy.h"
 #include "common/moe_hybrid_routing_stats.h"
+#include "common/parallel_upload.h"
 #include "common/peer_access.h"
 #include "common/sampler.h"
 #include "common/snapshot_backend.h"
@@ -25,7 +23,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <future>
-#include <new>
 #include <optional>
 #include <random>
 #include <string>
@@ -49,6 +46,20 @@ static bool prompt_lookup_on() {
 // ids, on the expert device. A layer without them (or a failed allocation) only loses the read-ahead: the output does
 // not depend on it.
 static void load_qwen4exp_read_ahead(Qwen4ExpWeights & w) {
+    // Static (no-hot) read-ahead routers live in w.static_ahead_derived and
+    // survive target-only release/reinstate without rebuilding on hip:1.
+    if (!w.hot && !w.static_ahead_router.empty()) {
+        w.ahead_router = w.static_ahead_router;
+        w.ahead_ids = w.static_ahead_ids;
+        return;
+    }
+    // If switching from no-hot to hot experts, release the static copy so
+    // alternating cycles never leak or retain duplicate router blocks.
+    if (w.hot && !w.static_ahead_router.empty()) {
+        w.static_ahead_router.clear();
+        w.static_ahead_ids.clear();
+        w.static_ahead_derived.free();
+    }
     const int64_t qk = ggml_blck_size(GGML_TYPE_Q8_0);
     std::vector<std::vector<int32_t>> cold_ids((size_t) w.n_layer);
     for (int il = 0; il < w.n_layer; ++il) {
@@ -62,41 +73,88 @@ static void load_qwen4exp_read_ahead(Qwen4ExpWeights & w) {
     }
     w.ahead_router.assign((size_t) w.n_layer, nullptr);
     w.ahead_ids.assign((size_t) w.n_layer, nullptr);
-    ggml_context * ctx = w.derived.open(2 * (size_t) w.n_layer);
+    const bool persistent_on_expert = (w.hot == nullptr);
+    Qwen4ExpDerived & owner = persistent_on_expert ? w.static_ahead_derived : w.derived;
+    ggml_context * ctx = owner.open(2 * (size_t) w.n_layer);
     for (int il = 0; ctx && il < w.n_layer; ++il) {
         const int64_t n_cold = (int64_t) cold_ids[(size_t) il].size();
         if (n_cold == 0) continue;
         w.ahead_router[(size_t) il] = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, w.n_embd, n_cold);
         w.ahead_ids[(size_t) il] = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_cold);
     }
-    if (!ctx || !w.derived.commit(w.expert_backend)) {
+    if (!ctx || !owner.commit(w.expert_backend)) {
         w.ahead_router.clear();
         w.ahead_ids.clear();
         std::fprintf(stderr, "[qwen4exp] read-ahead: allocation failed, off\n");
         return;
     }
-    std::vector<float> all((size_t) w.n_embd * (size_t) w.n_expert), rows;
-    std::vector<uint8_t> q;
-    size_t bytes = 0;
-    int layers = 0;
+    // Fetch, quantize in parallel, and upload in bounded layer batches (8 layers
+    // at a time) so peak host RAM stays small instead of retaining every F32
+    // router simultaneously.
+    std::vector<int> active_layers;
+    active_layers.reserve((size_t) w.n_layer);
     for (int il = 0; il < w.n_layer; ++il) {
-        if (!w.ahead_router[(size_t) il]) continue;
-        const std::vector<int32_t> & ids = cold_ids[(size_t) il];
-        ggml_backend_tensor_get(w.layers[(size_t) il].ffn_gate_inp, all.data(), 0, all.size() * sizeof(float));
-        rows.resize(ids.size() * (size_t) w.n_embd);
-        for (size_t j = 0; j < ids.size(); ++j) {
-            std::memcpy(rows.data() + j * (size_t) w.n_embd, all.data() + (size_t) ids[j] * (size_t) w.n_embd,
-                        (size_t) w.n_embd * sizeof(float));
-        }
-        q.resize(ggml_nbytes(w.ahead_router[(size_t) il]));
-        ggml_quantize_chunk(GGML_TYPE_Q8_0, rows.data(), q.data(), 0, (int64_t) ids.size(), w.n_embd, nullptr);
-        ggml_backend_tensor_set(w.ahead_router[(size_t) il], q.data(), 0, q.size());
-        ggml_backend_tensor_set(w.ahead_ids[(size_t) il], ids.data(), 0, ids.size() * sizeof(int32_t));
-        bytes += q.size() + ids.size() * sizeof(int32_t);
-        ++layers;
+        if (w.ahead_router[(size_t) il]) active_layers.push_back(il);
     }
-    std::fprintf(stderr, "[qwen4exp] read-ahead: routers of %d layers on the expert device (%.1f MiB)\n", layers,
-                 bytes / 1048576.0);
+    const size_t full_elems = (size_t) w.n_embd * (size_t) w.n_expert;
+    constexpr size_t kBatchLayers = 8;
+    size_t bytes = 0;
+    bool upload_ok = true;
+    for (size_t b0 = 0; b0 < active_layers.size() && upload_ok; b0 += kBatchLayers) {
+        const size_t b_cnt = std::min(kBatchLayers, active_layers.size() - b0);
+        std::vector<std::vector<float>> raw_routers(b_cnt);
+        std::vector<std::vector<uint8_t>> q_routers(b_cnt);
+        for (size_t k = 0; k < b_cnt; ++k) {
+            const int il = active_layers[b0 + k];
+            raw_routers[k].resize(full_elems);
+            ggml_backend_tensor_get(w.layers[(size_t) il].ffn_gate_inp, raw_routers[k].data(), 0,
+                                    full_elems * sizeof(float));
+            q_routers[k].resize(ggml_nbytes(w.ahead_router[(size_t) il]));
+        }
+        std::atomic<size_t> next{0};
+        const int n = std::min<int>((int) b_cnt,
+                                    std::clamp((int) std::thread::hardware_concurrency(), 1, 16));
+        PinnedUploadPipeline::instance().run_workers(n, [&](int) {
+            std::vector<float> rows;
+            for (size_t k; (k = next.fetch_add(1)) < b_cnt;) {
+                const int il = active_layers[b0 + k];
+                const std::vector<int32_t> & ids = cold_ids[(size_t) il];
+                rows.resize(ids.size() * (size_t) w.n_embd);
+                for (size_t j = 0; j < ids.size(); ++j) {
+                    std::memcpy(rows.data() + j * (size_t) w.n_embd,
+                                raw_routers[k].data() + (size_t) ids[j] * (size_t) w.n_embd,
+                                (size_t) w.n_embd * sizeof(float));
+                }
+                ggml_quantize_chunk(GGML_TYPE_Q8_0, rows.data(), q_routers[k].data(), 0,
+                                    (int64_t) ids.size(), w.n_embd, nullptr);
+            }
+        });
+        raw_routers.clear();
+        std::vector<UploadPiece> pieces;
+        pieces.reserve(b_cnt * 2);
+        for (size_t k = 0; k < b_cnt; ++k) {
+            const int il = active_layers[b0 + k];
+            const std::vector<int32_t> & ids = cold_ids[(size_t) il];
+            append_upload_pieces(pieces, w.ahead_router[(size_t) il], q_routers[k].data(), q_routers[k].size());
+            append_upload_pieces(pieces, w.ahead_ids[(size_t) il],
+                                 reinterpret_cast<const uint8_t *>(ids.data()), ids.size() * sizeof(int32_t));
+            bytes += q_routers[k].size() + ids.size() * sizeof(int32_t);
+        }
+        upload_pieces(pieces, 0, &upload_ok);
+    }
+    if (!upload_ok) {
+        w.ahead_router.clear();
+        w.ahead_ids.clear();
+        if (persistent_on_expert) w.static_ahead_derived.free();
+        std::fprintf(stderr, "[qwen4exp] read-ahead: GPU upload failed, off\n");
+        return;
+    }
+    if (persistent_on_expert) {
+        w.static_ahead_router = w.ahead_router;
+        w.static_ahead_ids = w.ahead_ids;
+    }
+    std::fprintf(stderr, "[qwen4exp] read-ahead: routers of %zu layers on the expert device (%.1f MiB)\n",
+                 active_layers.size(), bytes / 1048576.0);
 }
 
 // Split mode: the LM head's last rows on the expert device, which computes their logits while the target computes
@@ -110,6 +168,9 @@ static void load_qwen4exp_read_ahead(Qwen4ExpWeights & w) {
 static constexpr int kLmHeadTailPercent = 20;
 
 static void load_qwen4exp_output_tail(Qwen4ExpWeights & w, ggml_backend_t target) {
+    // Already resident on the expert device across target-only release/reinstate,
+    // or unused when an active LoRA adapts output.weight on the target GPU.
+    if (w.output_tail || (w.lora && w.lora->has(w.output))) return;
     const ggml_tensor * out = w.output;
     const bool type_ok = out && (out->type == GGML_TYPE_Q8_0 || (w.replica_split && out->type == GGML_TYPE_Q6_K));
     if (!w.expert_backend || (!w.experts_offloaded() && !w.replica_split) || !type_ok || !ggml_is_contiguous(out) ||
@@ -118,15 +179,23 @@ static void load_qwen4exp_output_tail(Qwen4ExpWeights & w, ggml_backend_t target
         !ggml_backend_cuda_rdna4_rows_device(ggml_backend_cuda_get_device_id(w.expert_backend))) return;
     const int64_t rows = out->ne[1], tail = rows * kLmHeadTailPercent / 100;
     if (tail <= 0 || tail >= rows) return;
-    ggml_context * ctx = w.derived.open(1);
+    ggml_context * ctx = w.expert_derived.open(1);
     ggml_tensor * t = ctx ? ggml_new_tensor_2d(ctx, out->type, out->ne[0], tail) : nullptr;
-    if (!t || !w.derived.commit(w.expert_backend)) {
+    if (!t || !w.expert_derived.commit(w.expert_backend)) {
         std::fprintf(stderr, "[qwen4exp] LM head: no room for its last rows on the expert device\n");
         return;
     }
     std::vector<uint8_t> bytes(ggml_nbytes(t));   // through the host: the two GPUs need not reach each other
     ggml_backend_tensor_get(out, bytes.data(), (size_t) (rows - tail) * out->nb[1], bytes.size());
-    ggml_backend_tensor_set(t, bytes.data(), 0, bytes.size());
+    std::vector<UploadPiece> pieces;
+    append_upload_pieces(pieces, t, bytes.data(), bytes.size());
+    bool tail_ok = true;
+    upload_pieces(pieces, 0, &tail_ok);
+    if (!tail_ok) {
+        w.expert_derived.free();
+        std::fprintf(stderr, "[qwen4exp] LM head: GPU upload failed for tail rows\n");
+        return;
+    }
     w.output_tail = t;
     std::fprintf(stderr, "[qwen4exp] LM head: rows %lld..%lld of %lld on the expert device (%.1f MiB)\n",
                  (long long) (rows - tail), (long long) rows - 1, (long long) rows, bytes.size() / 1048576.0);
@@ -134,20 +203,11 @@ static void load_qwen4exp_output_tail(Qwen4ExpWeights & w, ggml_backend_t target
 
 // Split mode: hot expert slots for `budget` bytes on the target (Qwen4ExpHotSet), started from the routing-stats CSV
 // when one is given, and the expert device's read-ahead.
-static bool load_qwen4exp_hot_experts(ggml_backend_t backend, Qwen4ExpWeights & w, const std::string & csv,
+static bool load_qwen4exp_hot_experts(ggml_backend_t backend, Qwen4ExpWeights & w, const MoeHybridRoutingStats * stats,
                                       uint64_t budget) {
-    MoeHybridRoutingStats stats;
-    if (!csv.empty()) {
-        std::string err;
-        if (!MoeHybridRoutingStats::load_csv(csv.c_str(), stats, &err) ||
-            !stats.matches(w.n_layer, w.n_expert, w.n_expert_used)) {
-            std::fprintf(stderr, "[qwen4exp] hot experts: %s: %s\n", csv.c_str(), err.empty() ? "shape mismatch" : err.c_str());
-            return false;
-        }
-    }
     if (budget > 0) {
         auto hot = std::make_unique<Qwen4ExpHotSet>();
-        if (hot->init(backend, w, budget, csv.empty() ? nullptr : &stats)) {
+        if (hot->init(backend, w, budget, stats)) {
             w.hot = std::move(hot);
         } else {
             std::fprintf(stderr, "[qwen4exp] hot experts: no room for a slot per layer (%.2f GiB)\n",
@@ -159,8 +219,9 @@ static bool load_qwen4exp_hot_experts(ggml_backend_t backend, Qwen4ExpWeights & 
 }
 
 // Split mode: the last `layers` full-attention layers run their attention on the expert device, beside their cache
-// rows (Qwen4ExpCache::remote_layers), so their projection, norm and indexer weights move there. Layers moved before
-// stay; the target's copies stay in its weights buffer.
+// rows (Qwen4ExpCache::remote_layers), so their projection, norm and indexer weights move there into
+// w.expert_derived (surviving target-only release/reinstate). Layers moved before stay; the target's copies stay
+// in its weights buffer.
 static bool move_qwen4exp_attention(Qwen4ExpWeights & w, int layers) {
     const ggml_backend_buffer_type_t expert = ggml_backend_get_default_buffer_type(w.expert_backend);
     std::vector<ggml_tensor **> fields;
@@ -174,15 +235,22 @@ static bool move_qwen4exp_attention(Qwen4ExpWeights & w, int layers) {
         }
     }
     if (fields.empty()) return true;
-    ggml_context * ctx = w.derived.open(fields.size());
+    ggml_context * ctx = w.expert_derived.open(fields.size());
     std::vector<ggml_tensor *> moved;
     for (ggml_tensor ** f : fields) moved.push_back(ctx ? ggml_dup_tensor(ctx, *f) : nullptr);
-    if (!ctx || !w.derived.commit(w.expert_backend)) return false;
-    std::vector<uint8_t> bytes;
+    if (!ctx || !w.expert_derived.commit(w.expert_backend)) return false;
+    std::vector<std::vector<uint8_t>> buffers(fields.size());
+    std::vector<UploadPiece> pieces;
+    pieces.reserve(fields.size());
     for (size_t i = 0; i < fields.size(); ++i) {   // through the host: the two GPUs need not reach each other
-        bytes.resize(ggml_nbytes(*fields[i]));
-        ggml_backend_tensor_get(*fields[i], bytes.data(), 0, bytes.size());
-        ggml_backend_tensor_set(moved[i], bytes.data(), 0, bytes.size());
+        buffers[i].resize(ggml_nbytes(*fields[i]));
+        ggml_backend_tensor_get(*fields[i], buffers[i].data(), 0, buffers[i].size());
+        append_upload_pieces(pieces, moved[i], buffers[i].data(), buffers[i].size());
+    }
+    bool upload_ok = true;
+    upload_pieces(pieces, 0, &upload_ok);
+    if (!upload_ok) return false;
+    for (size_t i = 0; i < fields.size(); ++i) {
         *fields[i] = moved[i];
     }
     return true;
@@ -198,7 +266,7 @@ static size_t qwen4exp_free_memory(ggml_backend_t backend) {
 
 int qwen4exp_select_chunk(ggml_backend_t backend, const Qwen4ExpWeights & w,
         Qwen4ExpCache & cache, int slots, int resident_slots, size_t * snapshot_budget, Qwen4ExpChunkPlan * plan,
-        size_t snapshot_keep, size_t reserved, int restore_spacing) {
+        size_t snapshot_keep, size_t reserved, int restore_spacing, size_t * chosen_required_out) {
     if (slots < 1 || resident_slots < 1 || resident_slots > slots) return 0;
     const size_t free_now = qwen4exp_free_memory(backend);
     const size_t available = free_now > reserved ? free_now - reserved : 0;
@@ -328,7 +396,10 @@ int qwen4exp_select_chunk(ggml_backend_t backend, const Qwen4ExpWeights & w,
                   : !w.expert_backend ? kQwen4ExpMaxChunk : kQwen4ExpSplitMaxChunk);
     struct Plan { size_t graph = 0, ring = 0, host = 0, scratch = 0; };
     std::vector<std::pair<int, Plan>> plans;   // one per probed chunk size
+    std::unordered_map<int, size_t> probed_workspace;
     auto chunk_workspace = [&](int n) {
+        auto cached = probed_workspace.find(n);
+        if (cached != probed_workspace.end()) return cached->second;
         size_t graph = 0, inputs = 0, mask = 0, host = runtime_host, scratch = runtime_scratch;
         // End-of-context QSA workspace, and the largest dense span before QSA.
         // Include an unaligned context tail, which can fall back to dense FA.
@@ -356,6 +427,7 @@ int qwen4exp_select_chunk(ggml_backend_t backend, const Qwen4ExpWeights & w,
             if (tail < n && !measure(tail, cache.max_ctx)) return SIZE_MAX;
         }
         const size_t workspace = graph + slots * (inputs + mask) + host + scratch;
+        probed_workspace[n] = workspace;
         std::fprintf(stderr, "[qwen4exp] chunk-plan rows=%d graph=%zu ring=%zu host=%zu scratch=%zu required=%zu available=%zu\n",
             n, graph, slots * (inputs + mask), host, scratch, fixed + workspace, available);
         return workspace;
@@ -393,6 +465,13 @@ int qwen4exp_select_chunk(ggml_backend_t backend, const Qwen4ExpWeights & w,
         const size_t workspace = chunk_workspace(plan->rows > 0 ? plan->rows : chunk);
         plan->chunk_bytes = workspace == SIZE_MAX ? SIZE_MAX
                           : fixed + (snapshot_budget ? *snapshot_budget : 0) + workspace;
+    }
+    if (chosen_required_out) {
+        *chosen_required_out = 0;
+        if (chunk > 0) {
+            const size_t ws = chunk_workspace(chunk);
+            if (ws != SIZE_MAX) *chosen_required_out = fixed + (snapshot_budget ? *snapshot_budget : 0) + ws;
+        }
     }
     std::fprintf(stderr, "[qwen4exp] chunk-auto ctx=%d slots=%d resident=%d chunk=%d state=%zu fixed=%zu available=%zu headroom=%zu\n",
         cache.max_ctx, slots, resident_slots, chunk, state,
@@ -470,132 +549,43 @@ bool Qwen4ExpBackend::init() {
     return load_target();
 }
 
-bool Qwen4ExpBackend::load_vision() {
-    if (cfg_.mmproj_path.empty()) return true;
-    if (weights_.image_pad_id < 0) {
-        std::fprintf(stderr, "[vision] this model's vocabulary has no <|image_pad|> token\n");
-        return false;
-    }
-    auto tower = std::make_unique<vision::Qwen35VisionTower>();
-    std::string error;
-    if (!tower->load(cfg_.mmproj_path, backend_, weights_.n_embd, error)) {
-        std::fprintf(stderr, "[vision] %s\n", error.c_str());
-        return false;
-    }
-    if (!image_input_) {
-        vision_config_ = tower->config();
-        image_input_ = true;
-    } else if (!tower->config().same_geometry(vision_config_)) {
-        std::fprintf(stderr, "[vision] the projector file changed while the model was parked\n");
-        return false;
-    }
-    vision_ = std::move(tower);
-    std::printf("[vision] projector loaded: %d layers, %.0f MiB, up to %d tokens per image\n",
-                vision_config_.layers, vision_->weight_bytes() / (1024.0 * 1024.0),
-                vision_config_.max_image_tokens);
-    return true;
-}
-
-std::string Qwen4ExpBackend::image_placeholder() const {
-    return image_input_ ? QWEN35_IMAGE_PLACEHOLDER : "";
-}
-
-ImagePrepareStatus Qwen4ExpBackend::prepare_images(std::vector<int32_t> & tokens,
-                                                   std::vector<EncodedImage> images,
-                                                   uint64_t context_capacity, uint64_t output_reserve,
-                                                   ImagePromptHandle & payload, std::string & error) const {
-    payload.reset();
-    if (images.empty()) {
-        // A pad typed into a text prompt would be embedded as an ordinary
-        // token, with no image behind it.
-        if (image_input_ && std::find(tokens.begin(), tokens.end(), weights_.image_pad_id) != tokens.end()) {
-            error = "image marker in a prompt without images";
-            return ImagePrepareStatus::invalid;
-        }
-        return ImagePrepareStatus::ok;
-    }
-    if (!image_input_) { error = "this model was started without --mmproj"; return ImagePrepareStatus::invalid; }
-    if (images.size() > MAX_REQUEST_IMAGES) { error = "too many images in request"; return ImagePrepareStatus::invalid; }
-    try {
-        auto prompt = std::make_shared<Qwen35ImagePrompt>();
-        prompt->owner = this;
-        for (const EncodedImage & image : images) {
-            auto decoded = vision::decode_image({image.bytes.data(), image.bytes.size()});
-            if (!decoded) { error = decoded.status.message; return ImagePrepareStatus::invalid; }
-            vision::Qwen35Pixels pixels;
-            if (!vision::qwen35_vision_preprocess(vision_config_, decoded.image, pixels, error)) {
-                return ImagePrepareStatus::invalid;
-            }
-            Qwen35ImageSlot slot;
-            slot.columns = pixels.grid_columns;
-            slot.rows = pixels.grid_rows;
-            prompt->slots.push_back(slot);
-            prompt->pixels.push_back(std::move(pixels));
-        }
-        const uint64_t limit = context_capacity > output_reserve ? context_capacity - output_reserve : 0;
-        if (!qwen35_expand_image_tokens(tokens, weights_.image_pad_id, prompt->slots, limit, error)) {
-            return ImagePrepareStatus::invalid;
-        }
-        prompt->expanded_tokens = tokens;
-        prompt->positions = qwen35_image_rope_positions((int) tokens.size(), prompt->slots);
-        payload = std::move(prompt);
-        return ImagePrepareStatus::ok;
-    } catch (const std::bad_alloc &) {
-        error = "image preparation allocation failed";
-        return ImagePrepareStatus::invalid;
-    }
-}
-
-bool Qwen4ExpBackend::encode_images(const Qwen35ImagePrompt & prompt, Qwen35ImageRows & rows,
-                                    std::string & error) {
-    if (prompt.owner != this || !vision_) {
-        error = "image binding does not belong to the loaded backend";
-        return false;
-    }
-    rows.prompt = &prompt;
-    bool ok = true;
-    int tokens = 0;
-    const auto start = std::chrono::steady_clock::now();
-    try {
-        rows.rows.resize(prompt.pixels.size());
-        for (size_t i = 0; ok && i < prompt.pixels.size(); ++i) {
-            ok = vision_->encode(prompt.pixels[i], rows.rows[i], error);
-            tokens += prompt.pixels[i].tokens();
-        }
-    } catch (const std::bad_alloc &) {
-        error = "image encoding allocation failed";
-        ok = false;
-    }
-    ggml_backend_synchronize(backend_);
-    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-    if (ok) {
-        std::printf("[vision] encoded %zu image(s), %d tokens, in %.0f ms\n", prompt.pixels.size(), tokens, ms);
-        std::fflush(stdout);
-    }
-    // The attention scratch is large and only needed here; give it back
-    // before prefill sizes its own graphs.
-    vision_->release_scratch();
-    return ok;
-}
-
 bool Qwen4ExpBackend::load_target() {
     snap_backend_ = snap_host_ ? snap_host_ : backend_;
     const int ctx_hint = cfg_.device.fit_ctx
         ? std::min<int>(cfg_.device.max_ctx, (int) kQwen4ExpStableQsaMaxCtx)
         : cfg_.device.max_ctx;
+    const size_t lora_reserve_bytes = (size_t) estimate_lora_adapters_bytes(cfg_.loras, backend_);
     if (!load_qwen4exp_gguf(cfg_.model_path, backend_, weights_,
                            cfg_.verify_width == 1 ? "0" : cfg_.draft_path.value_or(""),
                            QWEN4EXP_MTP_VOCAB, cfg_.ple_path.value_or(""),
-                           cfg_.max_concurrency, ctx_hint, kv_type_)) {
+                           cfg_.max_concurrency, ctx_hint, kv_type_,
+                           Qwen4ExpExpertLayout::Auto, lora_reserve_bytes)) {
         std::fprintf(stderr, "[qwen4exp] model load failed: %s\n",
                      luce_last_error());
         return false;
     }
-    if (!load_vision()) return false;
+    if (!load_vision()) {
+        return false;
+    }
+    if (!cfg_.loras.empty()) {
+        std::string lora_err;
+        const auto target_map = build_qwen4exp_lora_target_map(weights_);
+        if (!load_or_reload_lora_adapters(cfg_.loras, "qwen4exp", target_map, backend_,
+                                          weights_.lora, lora_digests_, lora_err)) {
+            std::fprintf(stderr, "[qwen4exp] %s\n", lora_err.c_str());
+            return false;
+        }
+    }
     expert_layout_ = weights_.replica_split       ? Qwen4ExpExpertLayout::ReplicaSplit
                    : weights_.experts_offloaded() ? Qwen4ExpExpertLayout::ExpertOffload
                                                   : Qwen4ExpExpertLayout::LocalOnly;
     load_qwen4exp_output_tail(weights_, backend_);
+    // Build static (no-hot) read-ahead routers on the expert device before
+    // plan_chunk() so cold start caches the exact static-router graph parity
+    // and the first split-mode reinstate hits the chunk-plan cache directly.
+    if (weights_.expert_backend && (cfg_.expert_placement_path.empty() || cfg_.max_concurrency > 1)) {
+        load_qwen4exp_read_ahead(weights_);
+    }
     resolve_indexer_recall();   // before the pool is sized: recall's rows come out of the auto budget
     size_kvflash_pool();
     // --max-ctx auto starts from the model's trained context (up to 1M on Qwen4-35B-A3B). Cap within QSA's 256K
@@ -607,7 +597,7 @@ bool Qwen4ExpBackend::load_target() {
     for (int il = 0; il < weights_.n_layer; ++il) {
         if (weights_.layers[il].is_full_attention) ++n_full_layers;
     }
-    if (kvflash_pool_ == 0 && n_full_layers > 0) {
+    if (kvflash_pool_for(cfg_.device.max_ctx) == 0 && n_full_layers > 0) {
         const int ratio = weights_.compress_ratios.empty() ? 1 :
             std::max(1, *std::max_element(weights_.compress_ratios.begin(), weights_.compress_ratios.end()));
         const bool qsa_active = weights_.qsa && ratio > 1;
@@ -621,7 +611,7 @@ bool Qwen4ExpBackend::load_target() {
             ? (size_t) weights_.indexer_head_size * sizeof(float) * (size_t) (ratio + 1) / (size_t) ratio : 0;
         const size_t layer_per_tok = kv_per_layer + idx_per_layer;
         const size_t free_now = qwen4exp_free_memory(backend_);
-        const size_t reserve = 3ull << 30;
+        const size_t reserve = (3ull << 30) + vision_scratch_reserve(backend_);
         if (!weights_.expert_backend) {
             if (cfg_.device.fit_ctx && layer_per_tok > 0 && free_now > reserve) {
                 const size_t per_tok = (size_t) cfg_.max_concurrency * n_full_layers * layer_per_tok +
@@ -633,7 +623,8 @@ bool Qwen4ExpBackend::load_target() {
                     cfg_.device.max_ctx = cap;
                 }
             }
-        } else if (remote_layers_ == 0 && layer_per_tok > 0) {
+        } else if (kvflash_pool_ == 0 && remote_layers_ == 0 && layer_per_tok > 0 &&
+                   !qwen4exp_has_full_attn_lora(weights_)) {
             // Pre-size remote full-attention layers on the expert device when GPU 0 cannot hold all slots' KV + headroom.
             const size_t per_layer_all_slots = (size_t) cfg_.max_concurrency * (size_t) cfg_.device.max_ctx * layer_per_tok;
             const size_t mtp_kv = weights_.mtp_eh_proj
@@ -671,7 +662,8 @@ bool Qwen4ExpBackend::load_target() {
     // expert device also overflows full-attention layers when GPU 0 needs room.
     for (;;) {
         const bool can_overflow = weights_.expert_backend && kvflash_pool_ == 0 &&
-            remote_layers_ < (int) cache_.full_layer_ids.size();
+            remote_layers_ < (int) cache_.full_layer_ids.size() &&
+            !qwen4exp_has_full_attn_lora(weights_);
         const bool need_plan = cfg_.device.fit_ctx || can_overflow;
         Qwen4ExpChunkPlan plan;
         chunk_ = plan_chunk(need_plan ? &plan : nullptr);
@@ -690,7 +682,7 @@ bool Qwen4ExpBackend::load_target() {
         if (fit) {
             search.fits = ctx;
             search.spare = plan.available - plan.required - snapshots;
-        } else if (const int remote = remote_layers_for(plan, missing); remote > remote_layers_) {
+        } else if (const int remote = can_overflow ? remote_layers_for(plan, missing) : remote_layers_; remote > remote_layers_) {
             remote_layers_ = remote;
             if (!move_qwen4exp_attention(weights_, remote_layers_)) {
                 std::fprintf(stderr, "[qwen4exp] moving attention to the expert device failed\n");
@@ -783,10 +775,10 @@ bool Qwen4ExpBackend::load_target() {
     }
     if (cache_.kvflash) {
         std::printf("[kvflash] resident pool %d tokens over %zu full-attn layers per slot (logical max_ctx %d, %d "
-                    "slots, prompt forwards <= %d rows), policy=lru%s\n",
+                    "slots, prompt forwards <= %d rows), policy=%s\n",
                     cache_.kvflash->pool_tokens(), cache_.full_layer_ids.size(), cache_.max_ctx,
                     cfg_.max_concurrency, qwen4exp_max_forward_rows(cache_),
-                    kvflash_policy_is_lru() ? "" : " (qwen4exp has no residency scorer yet)");
+                    recall_mode_ == 2 ? "qsa-recall" : (kvflash_policy_is_lru() ? "lru" : "lru (qwen4exp has no residency scorer yet)"));
     } else if (kvflash_pool_ > 0) {
         std::printf("[kvflash] pool %d holds the whole %d-token context: one row per position\n",
                     kvflash_pool_, cache_.max_ctx);
@@ -805,10 +797,41 @@ bool Qwen4ExpBackend::load_hot_experts() {
     if (!weights_.experts_offloaded() || chunk_ <= 0)
         return true;
     if (cfg_.expert_placement_path.empty() || cfg_.max_concurrency > 1)
-        return load_qwen4exp_hot_experts(backend_, weights_, std::string(), 0);
+        return load_qwen4exp_hot_experts(backend_, weights_, nullptr, 0);
+
+    // Load & cache parsed MoeHybridRoutingStats across release/reinstate (skip CSV re-parse unless changed).
+    FileIdentity cur_id;
+    const bool have_id = query_file_identity(cfg_.expert_placement_path, cur_id);
+    if (!have_id) cached_routing_stats_valid_ = false;
+    if (!cached_routing_stats_valid_ || cur_id != cached_routing_stats_id_ ||
+        !cached_routing_stats_.matches(weights_.n_layer, weights_.n_expert, weights_.n_expert_used)) {
+        MoeHybridRoutingStats stats;
+        std::string err;
+        if (!MoeHybridRoutingStats::load_csv(cfg_.expert_placement_path.c_str(), stats, &err) ||
+            !stats.matches(weights_.n_layer, weights_.n_expert, weights_.n_expert_used)) {
+            std::fprintf(stderr, "[qwen4exp] hot experts: %s: %s\n",
+                         cfg_.expert_placement_path.c_str(), err.empty() ? "shape mismatch" : err.c_str());
+            return false;
+        }
+        cached_routing_stats_ = std::move(stats);
+        cached_routing_stats_id_ = cur_id;
+        cached_routing_stats_valid_ = true;
+    }
+
     Qwen4ExpChunkPlan room;
-    room.rows = chunk_;
-    plan_chunk(&room);
+    int cached_chunk = 0;
+    size_t cached_snap = SIZE_MAX;
+    size_t cached_req = 0;
+    if (try_cached_plan(/*has_hot=*/false, cached_chunk, cached_snap, &cached_req) &&
+        cached_chunk == chunk_ && cached_req > 0) {
+        const size_t free_now = qwen4exp_free_memory(backend_);
+        const size_t reserved = pflash_reserve(backend_) + vision_scratch_reserve(backend_);
+        room.available = free_now > reserved ? free_now - reserved : 0;
+        room.chunk_bytes = cached_req;
+    } else {
+        room.rows = chunk_;
+        plan_chunk(&room);
+    }
     // Reserve explicit headroom for the planner's 10% safety band, hot-set graph growth, and HIP graph executable
     // allocations outside ggml buffers (when GGML_CUDA_DISABLE_GRAPHS is unset).
     const size_t hip_graph_reserve = std::getenv("GGML_CUDA_DISABLE_GRAPHS") == nullptr ? (512ull << 20) : 0;
@@ -823,23 +846,35 @@ bool Qwen4ExpBackend::load_hot_experts() {
     std::fprintf(stderr, "[qwen4exp] hot experts: %.2f GiB beside a %d-row prompt chunk (available %.2f GiB, graph reserve %.2f GiB)\n",
                  (double) budget / (1ull << 30), chunk_, (double) room.available / (1ull << 30),
                  (double) (margin) / (1ull << 30));
-    if (!load_qwen4exp_hot_experts(backend_, weights_, cfg_.expert_placement_path, budget)) return false;
-    if (!weights_.hot) return true;
-    Qwen4ExpChunkPlan after;
-    after.rows = chunk_;
-    const int replanned = plan_chunk(&after);   // the decode and verify graphs grew with the hot experts' lanes
-    const bool explicit_over_budget =
-        cfg_.chunk > 0 &&
-        (after.chunk_bytes == 0 || after.chunk_bytes == SIZE_MAX ||
-         after.chunk_bytes + after.available / 10 > after.available);
-    if (replanned <= 0 || explicit_over_budget) {
-        std::fprintf(stderr, "[qwen4exp] hot experts: re-plan failed after graph growth, disabling hot set to preserve context/chunk\n");
-        weights_.hot.reset();
-        ggml_backend_cuda_trim_pool(backend_);
-        chunk_ = plan_chunk();
-        return chunk_ > 0;
+    const bool prev_has_ahead = !weights_.ahead_router.empty();
+    if (!load_qwen4exp_hot_experts(backend_, weights_, &cached_routing_stats_, budget)) return false;
+    if (!weights_.hot) {
+        const bool cur_has_ahead = !weights_.ahead_router.empty();
+        if (cur_has_ahead != prev_has_ahead) {
+            if (!try_cached_plan(/*has_hot=*/false, chunk_, snapshot_budget_)) {
+                chunk_ = plan_chunk();
+            }
+            return chunk_ > 0;
+        }
+        return true;
     }
-    chunk_ = replanned;
+    if (!try_cached_plan(/*has_hot=*/true, chunk_, snapshot_budget_)) {
+        Qwen4ExpChunkPlan after;
+        after.rows = chunk_;
+        const int replanned = plan_chunk(&after);   // the decode and verify graphs grew with the hot experts' lanes
+        const bool explicit_over_budget =
+            cfg_.chunk > 0 &&
+            (after.chunk_bytes == 0 || after.chunk_bytes == SIZE_MAX ||
+             after.chunk_bytes + after.available / 10 > after.available);
+        if (replanned <= 0 || explicit_over_budget) {
+            std::fprintf(stderr, "[qwen4exp] hot experts: re-plan failed after graph growth, disabling hot set to preserve context/chunk\n");
+            weights_.hot.reset();
+            ggml_backend_cuda_trim_pool(backend_);
+            chunk_ = plan_chunk();
+            return chunk_ > 0;
+        }
+        chunk_ = replanned;
+    }
     return chunk_ > 0;
 }
 
@@ -848,6 +883,38 @@ bool Qwen4ExpBackend::load_hot_experts() {
 size_t Qwen4ExpBackend::pflash_reserve(ggml_backend_t device, int ctx) const {
     if (cfg_.pflash_gpu < 0 || !device || ggml_backend_cuda_get_device_id(device) != cfg_.pflash_gpu) return 0;
     return cfg_.pflash_bytes + (size_t) std::max(0, ctx < 0 ? cache_.max_ctx : ctx) * cfg_.pflash_bytes_per_token;
+}
+
+bool Qwen4ExpBackend::try_cached_plan(bool has_hot, int & out_chunk, size_t & out_snapshot_budget,
+                                      size_t * out_required) const {
+    const CachedChunkPlan & c = has_hot ? cached_plan_hot_ : cached_plan_no_hot_;
+    if (!c.valid || c.chunk <= 0 || c.required == 0) return false;
+    const bool snap_on_device = (snap_backend_ == backend_);
+    const bool cur_has_hot = (weights_.hot != nullptr);
+    const int cur_hot_slots = weights_.hot ? weights_.hot->slots : 0;
+    const int cur_hot_lanes = weights_.hot ? weights_.hot->lanes : 0;
+    const bool cur_has_ahead = !weights_.ahead_router.empty();
+    const bool cur_explicit = (cfg_.chunk > 0);
+    if (c.max_ctx != cache_.max_ctx ||
+        c.max_concurrency != cfg_.max_concurrency ||
+        c.snap_on_device != snap_on_device ||
+        c.has_hot != has_hot ||
+        c.has_hot != cur_has_hot ||
+        c.hot_slots != cur_hot_slots ||
+        c.hot_lanes != cur_hot_lanes ||
+        c.has_ahead != cur_has_ahead ||
+        c.remote_layers != remote_layers_ ||
+        c.explicit_chunk != cur_explicit) {
+        return false;
+    }
+    const size_t free_now = qwen4exp_free_memory(backend_);
+    const size_t reserved = pflash_reserve(backend_) + vision_scratch_reserve(backend_);
+    const size_t available = free_now > reserved ? free_now - reserved : 0;
+    if (available - available / 10 < c.required) return false;
+    out_chunk = c.chunk;
+    out_snapshot_budget = snap_on_device ? c.snapshot_budget : SIZE_MAX;
+    if (out_required) *out_required = c.required;
+    return true;
 }
 
 // The prompt chunk, measured against free memory unless --chunk sets it (concurrent serving measures either way,
@@ -867,16 +934,44 @@ int Qwen4ExpBackend::plan_chunk(Qwen4ExpChunkPlan * plan) {
     // Prefix checkpoints with concurrent slots: each slot's restore point and capture in flight plus one shared
     // head, the server's concurrent prefix budget. One sequence keeps three.
     const int slots = cfg_.max_concurrency;
+    size_t fit_required = 0;
     const int fit = qwen4exp_select_chunk(backend_, weights_, cache_, slots, 1,
                                           allowance(snapshot_count()), plan,
                                           snapshot_bytes_estimate(cache_.max_ctx),
-                                          pflash_reserve(backend_),
-                                          restore_point_spacing());
-    return cfg_.chunk > 0 && fit > 0 ? explicit_chunk : fit;
+                                          pflash_reserve(backend_) + vision_scratch_reserve(backend_),
+                                          restore_point_spacing(),
+                                          &fit_required);
+    const int chosen = cfg_.chunk > 0 && fit > 0 ? explicit_chunk : fit;
+    size_t cache_required = 0;
+    if (chosen > 0) {
+        if (cfg_.chunk <= 0) {
+            if (fit_required > 0) cache_required = fit_required;
+        } else if (plan && plan->rows == chosen &&
+                   plan->chunk_bytes > 0 && plan->chunk_bytes != SIZE_MAX &&
+                   plan->chunk_bytes + plan->available / 10 <= plan->available) {
+            cache_required = plan->chunk_bytes;
+        }
+    }
+    if (cache_required > 0) {
+        CachedChunkPlan & entry = weights_.hot ? cached_plan_hot_ : cached_plan_no_hot_;
+        entry.valid           = true;
+        entry.chunk           = chosen;
+        entry.required        = cache_required;
+        entry.snapshot_budget = (snap_backend_ == backend_) ? snapshot_budget_ : SIZE_MAX;
+        entry.max_ctx         = cache_.max_ctx;
+        entry.max_concurrency = cfg_.max_concurrency;
+        entry.snap_on_device  = (snap_backend_ == backend_);
+        entry.has_hot         = (weights_.hot != nullptr);
+        entry.hot_slots       = weights_.hot ? weights_.hot->slots : 0;
+        entry.hot_lanes       = weights_.hot ? weights_.hot->lanes : 0;
+        entry.has_ahead       = !weights_.ahead_router.empty();
+        entry.remote_layers   = remote_layers_;
+        entry.explicit_chunk  = (cfg_.chunk > 0);
+    }
+    return chosen;
 }
 
 void Qwen4ExpBackend::release_target() {
-    vision_.reset();
     for (int i = 0; i < kMaxSlots; ++i) {
         snapshot_free(i);
         free_qwen4exp_snapshot(displaced_[i]);
@@ -887,6 +982,7 @@ void Qwen4ExpBackend::release_target() {
     seq_caches_.clear();
     free_qwen4exp_cache(cache_);
     free_qwen4exp_slot_states(slot_states_);
+    vision_.reset();
     free_qwen4exp_weights(weights_);
     ggml_backend_cuda_trim_pool(backend_); // also frees the bf16 weight shadows keyed by the freed weights' addresses
 }
@@ -911,22 +1007,34 @@ bool Qwen4ExpBackend::create_main_cache() {
 // memory). It holds the full-attention layers' F16 K/V; the MTP draft layer keeps one row per position.
 void Qwen4ExpBackend::size_kvflash_pool() {
     const Qwen4ExpWeights & w = weights_;
-    int64_t n_full = 0, recall_bytes = 0;
+    int64_t n_full = 0, recall_bytes_f16 = 0, recall_bytes_f32 = 0;
     for (int il = 0; il < w.n_layer; ++il) {
         n_full += w.layers[il].is_full_attention;
-        if (recall_mode_ > 0 && w.layers[il].is_full_attention)
-            recall_bytes += q4_recall_layer_bytes(cfg_.device.max_ctx, w.indexer_head_size,
-                                                  il < (int) w.compress_ratios.size() ? w.compress_ratios[il] : 0);
+        if (recall_mode_ > 0 && w.layers[il].is_full_attention) {
+            const int ratio = il < (int) w.compress_ratios.size() ? w.compress_ratios[il] : 0;
+            recall_bytes_f16 += q4_recall_layer_bytes(cfg_.device.max_ctx, w.indexer_head_size, ratio, /*f16_raw=*/true);
+            recall_bytes_f32 += q4_recall_layer_bytes(cfg_.device.max_ctx, w.indexer_head_size, ratio, /*f16_raw=*/false);
+        }
     }
+    recall_bytes_f16 *= cfg_.max_concurrency;
+    recall_bytes_f32 *= cfg_.max_concurrency;
     KvFlashAutoBudget budget;
     budget.free_bytes = (int64_t) qwen4exp_free_memory(backend_);
     // The decode graphs and a prompt chunk, which the planner sizes after, and a PFlash drafter on this GPU.
     // No cache yet: the drafter's per-token room is counted at the configured context. recall_bytes: the indexer rows
     // a recall mode keeps at the full context beside the pool (settling may still drop them; the pool then just stays smaller).
-    budget.reserve_bytes = (2ll << 30) + (int64_t) pflash_reserve(backend_, cfg_.device.max_ctx) + recall_bytes;
+    const int64_t base_reserve = (2ll << 30) + (int64_t) pflash_reserve(backend_, cfg_.device.max_ctx) +
+                                 (int64_t) vision_scratch_reserve(backend_);
+    budget.reserve_bytes = base_reserve + recall_bytes_f16;
     budget.bytes_per_token = cfg_.max_concurrency * n_full * w.n_head_kv *
         (int64_t) (ggml_row_size(kv_type_, w.n_embd_head_k) + ggml_row_size(kv_type_, w.n_embd_head_v));
     kvflash_pool_ = kvflash_pool_from_env(cfg_.device.max_ctx, KvFlashConfig{}, /*scorer_expected=*/false, budget);
+    // If auto sized up to full context under F16 raw-key savings, kvflash_pool_for() disables paging and allocates
+    // F32 raw keys; re-size with F32 reserve so auto does not overcommit when full context only fits with F16.
+    if (kvflash_pool_ >= cfg_.device.max_ctx && recall_bytes_f32 > recall_bytes_f16) {
+        budget.reserve_bytes = base_reserve + recall_bytes_f32;
+        kvflash_pool_ = kvflash_pool_from_env(cfg_.device.max_ctx, KvFlashConfig{}, /*scorer_expected=*/false, budget);
+    }
 }
 
 // LUCE_Q4_INDEXER_RECALL (0 off, 1 score only, 2 recall), LUCE_Q4_RECALL_QUERIES and LUCE_Q4_RECALL_TAIL. An invalid value
@@ -939,22 +1047,20 @@ void Qwen4ExpBackend::resolve_indexer_recall() {
             std::fprintf(stderr, "[q4-recall] %s=\"%s\" is not an integer in [%d, %d]; using %d\n", name, v, lo, hi, r.value);
         return r.value;
     };
-    recall_mode_ = env_int("LUCE_Q4_INDEXER_RECALL", 0, 2, 0);
-    recall_queries_ = env_int("LUCE_Q4_RECALL_QUERIES", 2, 256, 64);
+    const int default_mode = (weights_.qsa && kvflash_pool_requested(std::getenv("LUCE_KVFLASH"))) ? 2 : 0;
+    recall_mode_ = env_int("LUCE_Q4_INDEXER_RECALL", 0, 2, default_mode);
+    recall_queries_ = env_int("LUCE_Q4_RECALL_QUERIES", 2, 256, 256);
     recall_tail_ = env_int("LUCE_Q4_RECALL_TAIL", 0, kQ4RecallTailMax, kQ4RecallTailDefault);
     pool_qsa_ = env_int("LUCE_Q4_POOL_QSA", 0, 1, 1) == 1;
-    if (recall_mode_ > 0 && cfg_.max_concurrency > 1) {   // ponytail: serial path only (no seq engine)
-        std::fprintf(stderr, "[q4-recall] LUCE_Q4_INDEXER_RECALL=%d refused with --max-concurrency %d (serial engine only); "
-                     "running with 0\n", recall_mode_, cfg_.max_concurrency);
-        recall_mode_ = 0;
-    }
     if (recall_mode_ > 0 && !weights_.qsa) {
         std::fprintf(stderr, "[q4-recall] LUCE_Q4_INDEXER_RECALL=%d refused: this model has no QSA indexer; running with 0\n",
                      recall_mode_);
         recall_mode_ = 0;
     }
-    // Before the cache is sized, so the pin equals --verify-width 5. ponytail: a later settle to score only keeps the pin.
+    // Before the cache is sized, so the pin equals --verify-width 3; restored if settling drops recall to 0.
+    recall_pinned_width_from_ = -1;
     if (const int w = q4_recall_verify_width(recall_mode_, cfg_.verify_width); w != cfg_.verify_width) {
+        recall_pinned_width_from_ = cfg_.verify_width;
         std::fprintf(stderr, "[q4-recall] LUCE_Q4_INDEXER_RECALL=2 pins the MTP verify width to %d (the adaptive width "
                      "varies with step timings, which changes recall's picks run to run; --verify-width overrides)\n", w);
         cfg_.verify_width = w;
@@ -968,66 +1074,19 @@ void Qwen4ExpBackend::settle_indexer_recall() {
     if (s.why)
         std::fprintf(stderr, "[q4-recall] LUCE_Q4_INDEXER_RECALL=%d: %s; running with %d\n", recall_mode_, s.why, s.mode);
     recall_mode_ = s.mode;
+    if (recall_mode_ == 0 && recall_pinned_width_from_ >= 0) {
+        cfg_.verify_width = recall_pinned_width_from_;
+        recall_pinned_width_from_ = -1;
+    }
     if (cache_.pool_qsa)
         std::fprintf(stderr, "[q4-recall] prompt chunks, decode and verify attend the KVFlash pool through QSA (resident blocks only; the "
                      "replayed tail densely; LUCE_Q4_POOL_QSA=0: dense over the pool)\n");
 }
 
 // After the prompt, before the first decode forward. Pool: chunks are the pager's. No pool (mode 1): virtual 64-token spans.
-void Qwen4ExpBackend::run_indexer_recall(std::optional<ScopedScoreHook> & keep) {
-    const auto t0 = std::chrono::steady_clock::now();
-    KvFlashPager * pager = cache_.kvflash.get();
-    const int n_pos = cache_.cur_pos;
-    const int chunk_tokens = pager ? pager->chunk_tokens() : 64;
-    const int pool_chunks = pager ? pager->pool_tokens() / chunk_tokens : 0;
-    if (pager && !q4_recall_pages(n_pos, pager->pool_tokens())) return;   // nothing paged out: nothing to recall
-    Qwen4ExpRecallPicks picks;
-    if (!qwen4exp_recall_picks(backend_, weights_, cache_, picks)) {
-        if (picks.graph_failed) std::fprintf(stderr, "[q4-recall] FAILED: the pick graph did not allocate or compute (%d positions)\n", n_pos);
-        else std::fprintf(stderr, "[q4-recall] skipped: no captured queries, or %d positions hold no more blocks than the top-k budget\n", n_pos);
-        return;
-    }
-    const int bpc = chunk_tokens / picks.ratio, n_chunks = (n_pos + chunk_tokens - 1) / chunk_tokens;
-    if (chunk_tokens % picks.ratio != 0) {
-        std::fprintf(stderr, "[q4-recall] chunk of %d tokens is not a multiple of the %d-token block; skipping\n",
-                     chunk_tokens, picks.ratio);
-        return;
-    }
-    std::vector<int> visible((size_t) picks.queries);   // query t sees the blocks complete at its own position
-    for (int t = 0; t < picks.queries; ++t) visible[(size_t) t] = (picks.pos0 + t + 1) / picks.ratio;
-    const std::vector<float> votes = q4_recall_chunk_votes(picks.ids, picks.layers, picks.queries, picks.budget, bpc,
-                                                           n_chunks, &visible);
-    const std::vector<float> scores = q4_recall_chunk_scores(votes);
-    double total = 0;
-    for (float v : votes) total += v;
-    const std::vector<int> top = q4_recall_top(scores, pool_chunks > 0 ? pool_chunks : 8);
-    std::string top_s;
-    for (size_t i = 0; i < top.size() && i < 8; ++i) {
-        char b[48];
-        std::snprintf(b, sizeof b, "%s%d:%d", i ? "," : "", top[i], (int) votes[(size_t) top[i]]);
-        top_s += b;
-    }
-    int nonres = 0;
-    for (int c : top) nonres += !(pager && pager->is_resident(c));
-    char resid[48] = "n/a";
-    if (pager) std::snprintf(resid, sizeof resid, "%d/%d", nonres, pool_chunks);
-    const auto ms = [&] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); };
-    std::fprintf(stderr, "[q4-recall] n_chunks=%d pool_chunks=%d top=[%s] nonresident_in_top=%s votes_total=%.0f ms=%.1f\n",
-                 n_chunks, pool_chunks, top_s.c_str(), resid, total, ms());
-    if (recall_mode_ < 2 || !pager) return;
-
-    // Mode 2: rank every chunk (resident or paged out) by votes. Chunks past the prompt (generated ones) outrank every
-    // prompt chunk so the decode's evictions take prompt chunks first. The hook stays for this request's decode.
-    keep.emplace(*pager);
-    pager->score_hook = [scores](int c) { return c < (int) scores.size() ? scores[(size_t) c] : 1e6f + (float) c; };
-    // ponytail: the newest chunks (the last turn) are protected by widening reselect's tail to the captured queries' span.
-    const int tail = std::min(4 + (picks.queries + chunk_tokens - 1) / chunk_tokens, pool_chunks / 2);
-    std::vector<uint8_t> was(n_chunks);
-    for (int c = 0; c < n_chunks; ++c) was[(size_t) c] = pager->is_resident(c);
-    const int events = pager->reselect(tail);
-    int page_ins = 0;
-    for (int c = 0; c < n_chunks; ++c) page_ins += !was[(size_t) c] && pager->is_resident(c);
-    std::fprintf(stderr, "[q4-recall] reselect tail=%d page_ins=%d page_events=%d ms=%.1f\n", tail, page_ins, events, ms());
+void Qwen4ExpBackend::run_indexer_recall(std::optional<ScopedScoreHook> & keep, int replay_from_pos,
+                                         std::vector<float> * out_scores) {
+    qwen4exp_run_indexer_recall(backend_, weights_, cache_, recall_mode_, keep, replay_from_pos, out_scores);
 }
 
 // A pool that holds the whole context pages nothing: such a context keeps one row per position (and QSA).
@@ -1070,9 +1129,10 @@ bool Qwen4ExpBackend::create_seq_caches() {
                                    draft_cap,
                                    &slot_states_, slot, remote_layers_,
                                    kvflash_pool_for(cfg_.device.max_ctx), take_kept_remote((size_t) slot),
-                                   0, kv_type_)) {
+                                   recall_mode_ > 0 && remote_layers_ == 0 ? recall_queries_ : 0, kv_type_)) {
             return false;
         }
+        cache.pool_qsa = pool_qsa_ && qwen4exp_pool_qsa_supported(backend_, weights_, cache);
         cache.split_owner = &cache_;
     }
     return true;
@@ -1083,10 +1143,17 @@ bool Qwen4ExpBackend::start_batch_engine() {
     if (!create_seq_caches()) return false;
     std::vector<Qwen4ExpCache *> caches{&cache_};
     for (Qwen4ExpCache & cache : seq_caches_) caches.push_back(&cache);
+    Qwen4ExpBatchEngine::ImageEncoder image_encoder;
+    if (image_input_) {
+        image_encoder = [this](const Qwen35ImagePrompt & prompt, Qwen35ImageRows & rows, std::string & error) {
+            return encode_images(prompt, rows, error);
+        };
+    }
     batch_engine_ = std::make_unique<Qwen4ExpBatchEngine>(
         backend_, weights_, std::move(caches), cfg_.device.max_ctx, chunk_, snapshot_budget_,
         cfg_.verify_width, &mtp_width_, &mtp_costs_, snap_backend_, prompt_lookup_on() ? &lookup_policy_ : nullptr,
-        this);
+        Qwen4ExpRecallConfig{recall_mode_, recall_queries_, recall_tail_},
+        image_input_ ? this : nullptr, std::move(image_encoder));
     // Its checkpoints are this backend's snapshots, which the disk session cache writes and reads.
     static_assert(Qwen4ExpBatchEngine::kPrefixCheckpoints == kMaxSlots, "one checkpoint per snapshot slot");
     batch_engine_->use_backend_snapshots(snapshots_.data(), displaced_.data());
@@ -1166,6 +1233,7 @@ ModelBackend::Residency Qwen4ExpBackend::residency() const {
     size_t target = 0, expert = 0;
     if (held_ == Held::all) {
         target += size(weights_.buf) + size(weights_.mtp_vocab_buf) + size(slot_states_.buf);
+        if (weights_.lora) target += weights_.lora->buffer_bytes();
         if (vision_) target += vision_->weight_bytes();
         target += size(cache_.buf);
         expert += size(cache_.remote_buf);
@@ -1176,6 +1244,8 @@ ModelBackend::Residency Qwen4ExpBackend::residency() const {
     }
     expert += size(weights_.expert_buf) + size(weights_.expert_host_buf);   // the stacks in locked host memory too
     expert += size(weights_.kept_expert_buf) + size(weights_.kept_expert_host_buf);
+    expert += weights_.expert_derived.total_bytes();        // output_tail on expert device
+    expert += weights_.static_ahead_derived.total_bytes();  // static read-ahead routers on expert device
     for (ggml_backend_buffer_t b : kept_remote_bufs_) expert += size(b);   // K/V kept through a release
     r.bytes.push_back(expert_gpu() >= 0 ? target : target + expert);
     if (expert_gpu() >= 0) r.bytes.push_back(expert);
@@ -1198,10 +1268,11 @@ void Qwen4ExpBackend::release_device_state(bool keep_experts) {
         t = now;
         return s;
     };
+    if (backend_) ggml_backend_synchronize(backend_);
+    if (!keep_experts && weights_.expert_backend) ggml_backend_synchronize(weights_.expert_backend);
     snapshot_flush_deferred();   // a deferred snapshot is the live cache: save it before the cache goes
     tokens_.clear();             // the serial path's cache no longer holds them
     logits_.clear();
-    vision_.reset();             // the vision tower allocates on the target backend
     free_drafter();
     if (batch_engine_) batch_engine_->release_device_state();
     const double s_engine = lap();
@@ -1221,11 +1292,18 @@ void Qwen4ExpBackend::release_device_state(bool keep_experts) {
     free_qwen4exp_slot_states(slot_states_);
     slot_states_ = {};
     const double s_caches = lap();
+    vision_.reset();
     free_qwen4exp_weights(weights_, keep_experts);
     const double s_weights = lap();
     // The pools' cached blocks, retained graphs and the weight shadows keyed by the freed weights' addresses.
-    ggml_backend_cuda_trim_pool(backend_);
-    if (weights_.expert_backend) ggml_backend_cuda_trim_pool(weights_.expert_backend);
+    if (backend_) {
+        ggml_backend_cuda_trim_pool(backend_); // also frees the bf16 weight shadows keyed by the freed weights' addresses
+        ggml_backend_synchronize(backend_);
+    }
+    if (weights_.expert_backend) {
+        ggml_backend_cuda_trim_pool(weights_.expert_backend);
+        if (!keep_experts) ggml_backend_synchronize(weights_.expert_backend);
+    }
     std::fprintf(stderr, "[qwen4exp] release stages: engine %.2f, caches %.2f, weights %.2f, pools %.2f s\n",
                  s_engine, s_caches, s_weights, lap());
 }
@@ -1251,12 +1329,13 @@ bool Qwen4ExpBackend::release_gpus(const std::vector<int> & gpus, std::string & 
     if (held_ == Held::all) {
         release_device_state(/*keep_experts=*/want == Held::experts);
     } else {   // experts -> none
-        for (ggml_backend_buffer_t * b : {&weights_.kept_expert_buf, &weights_.kept_expert_host_buf}) {
-            if (*b) ggml_backend_buffer_free(*b);
-            *b = nullptr;
-        }
+        if (weights_.expert_backend) ggml_backend_synchronize(weights_.expert_backend);
+        free_qwen4exp_weights(weights_, /*keep_experts=*/false);
         free_kept_remote_bufs();
-        if (weights_.expert_backend) ggml_backend_cuda_trim_pool(weights_.expert_backend);
+        if (weights_.expert_backend) {
+            ggml_backend_cuda_trim_pool(weights_.expert_backend);
+            ggml_backend_synchronize(weights_.expert_backend);
+        }
     }
     held_ = want;
     std::fprintf(stderr, "[qwen4exp] released %s in %.2f s\n",
@@ -1282,16 +1361,28 @@ bool Qwen4ExpBackend::reinstate(std::string & error) {
         stages.emplace_back(name, std::chrono::duration<double>(now - t).count());
         t = now;
     };
+    const size_t lora_reserve_bytes = (size_t) estimate_lora_adapters_bytes(cfg_.loras, backend_);
     if (!load_qwen4exp_gguf(cfg_.model_path, backend_, weights_,
                             cfg_.verify_width == 1 ? "0" : cfg_.draft_path.value_or(""),
                             QWEN4EXP_MTP_VOCAB, cfg_.ple_path.value_or(""),
                             cfg_.max_concurrency, cfg_.device.max_ctx, kv_type_,
-                            expert_layout_)) {
+                            expert_layout_, lora_reserve_bytes)) {
         return fail(std::string("model load failed: ") + luce_last_error());
     }
     lap("load");
-    if (!load_vision()) return fail("vision projector load failed");
+    if (!load_vision()) {
+        return fail("vision projector load failed");
+    }
     lap("vision");
+    if (!cfg_.loras.empty()) {
+        std::string lora_err;
+        const auto target_map = build_qwen4exp_lora_target_map(weights_);
+        if (!load_or_reload_lora_adapters(cfg_.loras, "qwen4exp", target_map, backend_,
+                                          weights_.lora, lora_digests_, lora_err)) {
+            return fail(lora_err);
+        }
+        lap("lora");
+    }
     load_qwen4exp_output_tail(weights_, backend_);
     lap("tail");
     // The context, the slots and the attention layers on the expert device are the ones found at first load.
@@ -1301,7 +1392,17 @@ bool Qwen4ExpBackend::reinstate(std::string & error) {
         return fail("moving attention to the expert device failed");
     }
     lap("attention");
-    chunk_ = plan_chunk();
+    // Reattach retained static read-ahead routers before chunk planning so the
+    // memory probe and cached-plan parity check match the actual decode/verify
+    // graph that will run after load_hot_experts().
+    if (!weights_.hot && (cfg_.expert_placement_path.empty() || cfg_.max_concurrency > 1) &&
+        !weights_.static_ahead_router.empty()) {
+        weights_.ahead_router = weights_.static_ahead_router;
+        weights_.ahead_ids = weights_.static_ahead_ids;
+    }
+    if (!try_cached_plan(/*has_hot=*/false, chunk_, snapshot_budget_)) {
+        chunk_ = plan_chunk();
+    }
     if (chunk_ <= 0) return fail("insufficient prefill memory at the fitted context");
     lap("plan");
     if (!load_hot_experts()) return fail("hot experts failed");
@@ -1358,24 +1459,20 @@ GenerateResult Qwen4ExpBackend::run(const GenerateRequest & req, const DaemonIO 
         result.fail(GenerateErrorCode::ContextOverflow, "qwen4exp request exceeds max_ctx");
         return result;
     }
+
     Qwen35ImageRows image_rows;
-    bool has_images = false;
     if (req.images) {
-        if (restored != 0 || restore_slot >= 0) {
-            result.fail(GenerateErrorCode::BackendSpecific, "image requests cannot resume from a snapshot");
-            return result;
-        }
         const auto * prompt = dynamic_cast<const Qwen35ImagePrompt *>(req.images.get());
         std::string image_error = "image binding does not match the prompt";
-        if (!prompt || prompt->owner != this || !prompt->matches(req.prompt) ||
+        if (!prompt || !prompt->matches(req.prompt) ||
             !encode_images(*prompt, image_rows, image_error)) {
             result.fail(GenerateErrorCode::BackendSpecific, image_error);
             return result;
         }
-        has_images = true;
+        cache_.rope.set_prompt(prompt->positions, prompt->first_image_begin());
+    } else if (restored == 0) {
+        cache_.rope.clear();
     }
-    last_request_had_images_ = has_images;
-    rope_delta_ = has_images ? image_rows.prompt->positions.next - (int) req.prompt.size() : 0;
 
     std::vector<float> logits = logits_;
     const int chunk = chunk_;
@@ -1384,13 +1481,14 @@ GenerateResult Qwen4ExpBackend::run(const GenerateRequest & req, const DaemonIO 
     // to recall_q; a cut starts a forward exactly there.
     const bool recall_on = recall_mode_ > 0 && cache_.recall_queries > 0;
     const int pool_tokens = cache_.kvflash ? cache_.kvflash->pool_tokens() : 0;
-    const bool recall = recall_on && !has_images && q4_recall_pages((int) req.prompt.size(), pool_tokens);
+    const bool recall = recall_on && q4_recall_pages((int) req.prompt.size(), pool_tokens);
     cache_.recall_q_n = 0;
     std::optional<ScopedScoreHook> recall_hook;
+    std::vector<float> recall_scores;
     // LUCE_Q4_RECALL_TAIL (mode 2, past the pool): prefill the prompt's last recall_tail_ tokens twice. The first pass
     // captures the queries recall ranks the chunks by; the state then rolls back to the tail's start, and the second
     // pass attends to the recalled chunks, which the decode keeps.
-    const bool tail_armed = recall_on && recall_mode_ == 2 && cache_.kvflash && !has_images;
+    const bool tail_armed = recall_on && recall_mode_ == 2 && cache_.kvflash;
     const Q4TailPath tail_path = tail_armed
         ? q4_recall_tail_path(pos, (int) req.prompt.size(), recall_tail_, pool_tokens, req.n_gen) : Q4TailPath::Off;
     int tail_pos = tail_path == Q4TailPath::TwoPass
@@ -1418,9 +1516,8 @@ GenerateResult Qwen4ExpBackend::run(const GenerateRequest & req, const DaemonIO 
 
     // MTP speculation (sidecar loaded, default graph, a budget that leaves room for a draft): the draft head
     // predicts x_{p+2} from the pair (h_p, x_{p+1}), h_p being the trunk's final HC residual at p. The pairs not yet
-    // run through the draft layer are pending (a pair's token arrives with the next forward). Image requests run
-    // autoregressively: the draft layer's M-RoPE positions do not carry the image delta.
-    const bool mtp = qwen4exp_verify_supported(cache_) && !has_images;
+    // run through the draft layer are pending (a pair's token arrives with the next forward).
+    const bool mtp = qwen4exp_verify_supported(cache_);
     const bool spec = !req.force_ar_decode && req.n_gen > 2 && mtp;
     const size_t hd = (size_t) weights_.n_embd * weights_.n_hc;
     std::vector<float> hidden;
@@ -1433,13 +1530,11 @@ GenerateResult Qwen4ExpBackend::run(const GenerateRequest & req, const DaemonIO 
 
     // Each restore point starts a chunk in both cold and resumed requests.
     // Capture cuts are restore points too, including a one-token interval.
-    const int snap_cut = !has_images && req.snap_slot >= 0 ? req.snap_pos : -1;
+    const int snap_cut = req.snap_slot >= 0 ? req.snap_pos : -1;
     std::vector<int> cuts = q4_prefill_cuts(req.restore_points, pos, snap_cut,
                                             recall ? (int) req.prompt.size() - recall_queries_ : -1, tail_pos);
     auto capture = [&]() {
-        if (!has_images && req.snap_slot >= 0 && req.snap_pos == pos) {
-            snapshot_save_replacing(req.snap_slot, restore_slot);
-        }
+        if (req.snap_slot >= 0 && req.snap_pos == pos) snapshot_save_replacing(req.snap_slot, restore_slot);
     };
 
     const auto t_pre0 = std::chrono::steady_clock::now();
@@ -1453,34 +1548,35 @@ GenerateResult Qwen4ExpBackend::run(const GenerateRequest & req, const DaemonIO 
     // failure/cancellation, so neither the prompt nor the reader can be freed
     // while a worker is using it. No GPU or cache mutation on that thread.
     auto prepare = [&](int offset) {
-        const int end = chunk_end(offset);
-        const int n = end - offset;
+        const int n_tok = chunk_end(offset) - offset;
         const int start = std::max(0, offset - std::max(0, weights_.ple_ngram_size - 1));
         std::vector<int32_t> prev(req.prompt.begin() + start, req.prompt.begin() + offset);
-        Qwen4ExpInputs res = qwen4exp_prepare_inputs(weights_, req.prompt.data() + offset, n, prev);
-        if (res.ok && has_images) {
-            image_rows.overwrite(res.emb.data(), offset, n, weights_.n_embd);
-            res.rope_pos.resize((size_t) 4 * n);
-            image_rows.prompt->positions.fill(res.rope_pos.data(), offset, n);
+        Qwen4ExpInputs out = qwen4exp_prepare_inputs(weights_, req.prompt.data() + offset, n_tok, prev);
+        if (out.ok && image_rows.prompt) {
+            image_rows.overwrite(out.emb.data(), offset, n_tok, weights_.n_embd);
         }
-        return res;
+        return out;
     };
     capture();
     auto inputs = pos < (int) req.prompt.size() ? prepare(pos) : Qwen4ExpInputs{};
     bool replay = false;   // the second tail pass: prompt chunks attend the pool densely
+    bool rewind_failed = false;
     auto tail_rewind = [&]() {
         if (!tail_snap.buf) return false;
-        run_indexer_recall(recall_hook);
+        run_indexer_recall(recall_hook, tail_pos, &recall_scores);
         tail_log.recalled = recall_hook.has_value();
         if (!recall_hook) {   // the pool is as the first pass left it: the replay would reproduce that pass exactly
             tail_log.stage = Q4TailStage::NothingRecalled;
             drop_tail();
             return false;
         }
-        const bool ok = restore_qwen4exp_snapshot(backend_, tail_snap, cache_);
+        const bool ok = restore_qwen4exp_snapshot(backend_, tail_snap, cache_, nullptr, false, /*refill_pager=*/false);
         tail_log.stage = ok ? Q4TailStage::Rewound : Q4TailStage::RewindFailed;
         drop_tail();
-        if (!ok) return false;
+        if (!ok) {
+            rewind_failed = true;
+            return false;
+        }
         pos = tail_pos;
         tail_pos = -1;
         replay = true;
@@ -1542,7 +1638,10 @@ GenerateResult Qwen4ExpBackend::run(const GenerateRequest & req, const DaemonIO 
         } else if (mtp) {   // single-row chunk: retain the original catch-up path
             mtp_pending.tok.assign(req.prompt.begin() + pos + (pos == 0 ? 1 : 0), req.prompt.begin() + pos + n);
             mtp_pending.h.insert(mtp_pending.h.end(), hidden.begin(), hidden.end());
-            if (!qwen4exp_mtp_catch_up(backend_, weights_, cache_, mtp_pending, 0)) {
+            const float * emb_override = (pos > 0 && inputs.emb.size() == (size_t) weights_.n_embd)
+                ? inputs.emb.data() : nullptr;
+            if (!qwen4exp_mtp_catch_up(backend_, weights_, cache_, mtp_pending, 0,
+                                       std::numeric_limits<int>::max(), emb_override)) {
                 result.fail(GenerateErrorCode::PrefillFailed, "qwen4exp MTP catch-up failed");
                 return result;
             }
@@ -1560,9 +1659,17 @@ GenerateResult Qwen4ExpBackend::run(const GenerateRequest & req, const DaemonIO 
         }
         if (pending.valid()) inputs = pending.get();
     }
-    // A failed rewind leaves the first pass's state in place: the prefill is complete and the request goes on to
-    // generate, only the tail replay is missing.
-    tail_log.status = tail_log.stage == Q4TailStage::RewindFailed ? "no-replay" : "ok";
+    if (rewind_failed) {
+        // restore_qwen4exp_snapshot may have truncated the pager or partially overwritten device state before failing.
+        // Fail closed and reset cache state instead of decoding on corrupted state.
+        reset_qwen4exp_state(backend_, cache_);
+        tokens_.clear();
+        logits_.clear();
+        tail_log.status = "rewind-failed";
+        result.fail(GenerateErrorCode::PrefillFailed, "qwen4exp recall tail rewind failed");
+        return result;
+    }
+    tail_log.status = "ok";
     const auto t_pre1 = std::chrono::steady_clock::now();
     result.prefill_s = std::chrono::duration<double>(t_pre1 - t_pre0).count();
     if (req.n_gen <= 0) {
@@ -1571,7 +1678,9 @@ GenerateResult Qwen4ExpBackend::run(const GenerateRequest & req, const DaemonIO 
         return result;
     }
 
-    if (recall && !recall_hook && tail_log.stage != Q4TailStage::NothingRecalled) run_indexer_recall(recall_hook);
+    if (recall && !recall_hook && tail_log.stage != Q4TailStage::NothingRecalled) {
+        run_indexer_recall(recall_hook, -1, &recall_scores);
+    }
     tail_log.recalled = recall_hook.has_value();
 
     std::mt19937_64 rng(request_rng_seed(req.sampler));
@@ -1653,6 +1762,14 @@ GenerateResult Qwen4ExpBackend::run(const GenerateRequest & req, const DaemonIO 
     auto on_drafts = [&](std::vector<int32_t> & draft_tokens) {
         if (decode_check_) decode_check_(true, draft_tokens, mtp_pending.h);
     };
+    const bool mid_recall_on = recall_mode_ == 2 && cache_.kvflash && cache_.pool_qsa && cache_.recall_queries > 0;
+    const int prompt_chunks = cache_.kvflash
+        ? ((int) req.prompt.size() + cache_.kvflash->chunk_tokens() - 1) / cache_.kvflash->chunk_tokens() : 0;
+    const int mid_recall_stride = std::min(16, std::max(1, cache_.recall_queries - QWEN4EXP_MTP_MAX_VERIFY));
+    cache_.decode_recall_n = 0;
+    cache_.decode_recall_pos0 = pos;
+    int mid_probes = 0, mid_page_ins = 0;
+    double mid_recall_ms = 0.0;
     while (more) {
         const int max_k = spec ? std::min(req.n_gen - (int) result.tokens.size() - 1, cache_.max_ctx - pos - 1) : 0;
         Qwen4ExpMtpStep step;
@@ -1669,7 +1786,7 @@ GenerateResult Qwen4ExpBackend::run(const GenerateRequest & req, const DaemonIO 
         if (!qwen4exp_mtp_step(backend_, weights_, cache_, pos, next, max_k, adaptive ? &mtp_width_ : nullptr,
                                mtp ? &mtp_pending : nullptr, sample_row, logits, step, on_drafts,
                                pick.lookup ? look.data() : nullptr, pick.lookup ? pick.width - 1 : 0,
-                               rows, top_n, rope_delta_)) {
+                               rows, top_n)) {
             result.fail(GenerateErrorCode::DecodeFailed, step.error);
             return result;
         }
@@ -1697,7 +1814,24 @@ GenerateResult Qwen4ExpBackend::run(const GenerateRequest & req, const DaemonIO 
             logits_.swap(logits);   // the last emitted row
         }
         pos += retained;
+        if (mid_recall_on) {
+            cache_.decode_recall_n += retained;
+            if (more && cache_.decode_recall_n >= mid_recall_stride) {
+                if (q4_recall_pages(pos, pool_tokens)) {
+                    if (!recall_hook) recall_hook.emplace(*cache_.kvflash);
+                    mid_page_ins += qwen4exp_mid_decode_recall(
+                        backend_, weights_, cache_, recall_scores, prompt_chunks, /*max_page_ins=*/8, &mid_recall_ms);
+                    ++mid_probes;
+                }
+                cache_.decode_recall_n = 0;
+                cache_.decode_recall_pos0 = pos;
+            }
+        }
         if (decode_check_) decode_check_(false, mtp_pending.tok, logits_);
+    }
+    if (mid_probes > 0) {
+        std::fprintf(stderr, "[q4-mid-recall] probes=%d page_ins=%d ms=%.1f\n",
+                     mid_probes, mid_page_ins, mid_recall_ms);
     }
     if (adaptive) mtp_costs_.store(mtp_width_, decode_ctx);
     if (cancelled) {
@@ -1763,9 +1897,13 @@ bool Qwen4ExpBackend::snapshot_save(int slot) {
 }
 
 bool Qwen4ExpBackend::snapshot_save_replacing(int slot, int source) {
-    if (slot < 0 || slot >= kMaxSlots || tokens_.empty() || last_request_had_images_ ||
+    if (slot < 0 || slot >= kMaxSlots || tokens_.empty() ||
         tokens_.size() != (size_t) cache_.cur_pos || logits_.empty() ||
         (cache_.mtp_k && cache_.mtp_prev_pos != cache_.cur_pos - 1)) return false;
+    if (cache_.rope.has_images() &&
+        (cache_.rope.first_image_begin <= 0 || cache_.cur_pos > cache_.rope.first_image_begin)) {
+        return false;
+    }
     snapshot_free(slot);
     // Only replace the restored ancestor, and only under pressure. Plan the
     // replacement before freeing it; an oversized or unrelated capture must
@@ -1784,13 +1922,14 @@ bool Qwen4ExpBackend::snapshot_save_replacing(int slot, int source) {
     for (int i = 0; i < kMaxSlots; ++i) {
         if (i == slot) continue;
         const auto & cand = snapshots_[i];
-        if (!cand.buf || cand.state_only || cand.rows_in_pager || cand.cur_pos <= 0 ||
+        if (!cand.buf || cand.state_only || cand.rows_in_pager || cand.kvflash_snap || cand.cur_pos <= 0 ||
             cand.cur_pos > cache_.cur_pos || cand.indexer_blocks > cache_.indexer_blocks) continue;
         if (cand.tokens.size() != (size_t) cand.cur_pos || cand.tokens.size() > tokens_.size()) continue;
         if (!std::equal(cand.tokens.begin(), cand.tokens.end(), tokens_.begin())) continue;
         if (!ancestor || cand.cur_pos > ancestor->cur_pos) ancestor = &cand;
     }
     if (!save_qwen4exp_snapshot(backend_, snap_backend_, cache_, s, ancestor)) return false;
+    s.rope.clear();   // prefix snapshots are pure text and never cross an image
     s.tokens = tokens_;
     s.logits = logits_;
     std::fprintf(stderr, "[qwen4exp-snap] slot=%d pos=%d bytes=%zu\n",
@@ -1799,9 +1938,13 @@ bool Qwen4ExpBackend::snapshot_save_replacing(int slot, int source) {
 }
 
 bool Qwen4ExpBackend::snapshot_save_deferred(int slot) {
-    if (slot < 0 || slot >= kMaxSlots || tokens_.empty() || last_request_had_images_ ||
+    if (slot < 0 || slot >= kMaxSlots || tokens_.empty() ||
         tokens_.size() != (size_t) cache_.cur_pos || logits_.empty() ||
         (cache_.mtp_k && cache_.mtp_prev_pos != cache_.cur_pos - 1)) return false;
+    if (cache_.rope.has_images() &&
+        (cache_.rope.first_image_begin <= 0 || cache_.cur_pos > cache_.rope.first_image_begin)) {
+        return false;
+    }
     snapshot_flush_deferred();
     snapshot_free(slot);
     if (!snapshot_fits(slot)) return false;
@@ -1921,8 +2064,13 @@ bool Qwen4ExpBackend::snapshot_fits(int slot, int replaced) const {
 
 GenerateResult Qwen4ExpBackend::restore_and_generate_impl(
         int slot, const GenerateRequest & req, const DaemonIO & io) {
-    // An image prompt cannot continue a token-identified snapshot.
-    if (req.images) return generate_impl(req, io);
+    if (req.images) {
+        // A snapshot is keyed by tokens, and pad tokens do not identify an image.
+        GenerateResult result;
+        result.fail(GenerateErrorCode::BackendSpecific,
+                    "image requests cannot resume from a snapshot");
+        return result;
+    }
     if (parked_ || !snapshot_used(slot)) {
         GenerateResult result;
         result.fail(parked_ ? GenerateErrorCode::ModelParked : GenerateErrorCode::InvalidSnapshotSlot);

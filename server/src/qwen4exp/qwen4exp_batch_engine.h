@@ -9,18 +9,32 @@
 #include "qwen4exp_cache.h"
 #include "qwen4exp_graph.h"
 #include "qwen4exp_mtp.h"
+#include "qwen4exp_recall.h"
 #include "qwen35/qwen35_image_request.h"
 
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
 #include <cstddef>
+#include <deque>
+#include <functional>
 #include <future>
 #include <memory>
+#include <mutex>
+#include <optional>
+#include <thread>
+#include <utility>
 #include <vector>
 
 namespace luce::common {
 
-class Qwen4ExpBackend;
 struct Qwen4ExpRow;
+
+struct Qwen4ExpRecallConfig {
+    int mode = 0;
+    int queries = 0;
+    int tail = kQ4RecallTailDefault;
+};
 
 // N-way independent-slot engine. Each slot owns a full cache; the pool is
 // admission/headroom bookkeeping only (there is no paged KV).
@@ -63,14 +77,16 @@ public:
     // How decoding slots beside each other step (above): measured, or always verify (where the plan allows it) or
     // always plain. Tests force each mode to check both against the requests' alone streams.
     enum class DecodeMode { measured, verify, plain };
+    using Q4RecallConfig = Qwen4ExpRecallConfig;
+    using ImageEncoder = std::function<bool(const Qwen35ImagePrompt &, Qwen35ImageRows &, std::string &)>;
 
     Qwen4ExpBatchEngine(ggml_backend_t backend, const Qwen4ExpWeights & weights,
                       std::vector<Qwen4ExpCache *> caches, int max_ctx,
                       int prefill_granule = 512, size_t prefix_allowance = 0,
                       int verify_width = 1, AdaptiveSpecWidth * mtp_width = nullptr,
                       SpecWidthCostMemory * mtp_costs = nullptr, ggml_backend_t snapshot_store = nullptr,
-                      PromptLookupPolicy * lookup_policy = nullptr,
-                      Qwen4ExpBackend * owner = nullptr);
+                      PromptLookupPolicy * lookup_policy = nullptr, Qwen4ExpRecallConfig recall = {},
+                      const void * image_owner = nullptr, ImageEncoder encode_images = {});
     ~Qwen4ExpBatchEngine() override;
 
     int slot_count() const override { return slots_.slot_count(); }
@@ -78,12 +94,10 @@ public:
     KvPoolTokens kv_pool_tokens() const override { return slots_.kv_pool_tokens(); }
     AdmitResult admit(uint64_t request_id, const std::vector<int32_t> & prompt,
                       const SamplerCfg & sampler) override;
-    bool supports_images() const override;
-    AdmitResult admit_images(uint64_t request_id,
-                             const std::vector<int32_t> & prompt,
-                             const SamplerCfg & sampler,
-                             const ImagePromptHandle & images) override;
-    bool kv_recomputable(int slot) const override;
+    bool supports_images() const override { return image_owner_ != nullptr && static_cast<bool>(encode_images_); }
+    AdmitResult admit_images(uint64_t request_id, const std::vector<int32_t> & prompt,
+                             const SamplerCfg & sampler, const ImagePromptHandle & images,
+                             const PrefixStorePlan * prefix = nullptr) override;
     bool supports_prefix_store() const override { return prefix_allowance_ > 0; }
     bool prefix_store_in_backend_snapshots() const override { return checkpoints_ != own_checkpoints_.data(); }
     // Keep the checkpoints in the backend's snapshot slots and the ones captures replace beside them
@@ -104,7 +118,7 @@ public:
     // A step of the MTP slot alone emits its accepted drafts and the verified token, at most the slot cache's draft
     // cap plus one (a fixed --verify-width, or QWEN4EXP_MTP_MAX_VERIFY when adaptive), so the scheduler keeps
     // drafting while a thinking budget is still open and hands off to single tokens only near its close.
-    int max_decode_tokens() const override;
+    int max_decode_tokens() const override { return mtp_slot_ >= 0 ? caches_[(size_t) mtp_slot_]->mtp_draft + 1 : 1; }
     void set_decode_mode(DecodeMode mode) {
         decode_mode_ = mode;
         spec_arbiter_.set_mode(
@@ -120,22 +134,9 @@ public:
     void reinstate_device_state(int prefill_granule) { prefill_granule_ = std::max(prefill_granule, 1); }
 
 private:
-    // Image requests travel the cold single-sequence path: their prompt chunks
-    // write the image rows and M-RoPE positions, decode runs one token per step
-    // with the image rotary delta, and neither MTP nor prefix snapshots touch
-    // the slot.
-    struct SlotImages {
-        ImagePromptHandle payload;
-        Qwen35ImageRows rows;
-        int rope_delta = 0;
-        bool active() const { return static_cast<bool>(payload); }
-    };
-    bool slot_has_images(int slot) const;
-    bool any_slot_images_active() const;
-    int slot_rope_delta(int slot) const;
-    void clear_slot_images(int slot);
+    friend struct Qwen4ExpPrefixTest;
     AdmitResult admit_cold(uint64_t request_id, const std::vector<int32_t> & prompt,
-                           const SamplerCfg & sampler, bool images = false);
+                           const SamplerCfg & sampler);
     // `rows`: the deeper checkpoint a state-only `checkpoint` takes its rows from.
     bool restore_prefix(int slot, const std::vector<int32_t> & prompt, PrefixStoreRef checkpoint,
                         PrefixStoreRef rows = {});
@@ -220,10 +221,80 @@ private:
         int pos0 = -1;
         std::vector<int32_t> tokens, ple_prev;
         std::future<Qwen4ExpInputs> inputs;
+        std::shared_ptr<std::atomic<bool>> cancelled;
     };
-    std::vector<InputGather> next_inputs_;   // per slot (prompt_inputs); joined first by the destructor
-    std::vector<SlotImages> slot_images_;    // per slot: image payload, encoded rows and rotary delta
-    Qwen4ExpBackend * owner_ = nullptr;      // backend owning the vision tower (null in standalone tests)
+    struct LookaheadJob {
+        int slot = -1;
+        std::vector<int32_t> tokens;
+        std::vector<int32_t> ple_prev;
+        std::promise<Qwen4ExpInputs> promise;
+        std::shared_ptr<std::atomic<bool>> cancelled;
+    };
+    std::future<Qwen4ExpInputs> submit_lookahead(
+        int slot, std::vector<int32_t> tokens, std::vector<int32_t> ple_prev,
+        std::shared_ptr<std::atomic<bool>> cancelled);
+    void clear_lookahead(int slot);
+    void wait_lookahead_idle();
+    void stop_lookahead_worker();
+    std::mutex lookahead_mu_;
+    std::condition_variable lookahead_cv_;
+    std::condition_variable lookahead_idle_cv_;
+    std::deque<LookaheadJob> lookahead_queue_;
+    bool lookahead_busy_ = false;
+    bool lookahead_stop_ = false;
+    std::thread lookahead_thread_;
+    std::vector<InputGather> next_inputs_;   // per slot (prompt_inputs)
+    std::vector<int> staged_decode_;
+    std::vector<std::pair<int, int>> staged_prefill_;
+    struct PendingPrefill {
+        int slot;
+        int count;
+        bool complete;
+        bool failed = false;
+        std::string error;
+        size_t segment;
+    };
+    std::vector<PendingPrefill> pending_prefills_scratch_;
+    std::vector<Qwen4ExpForwardSegment> forward_segments_scratch_;
+    std::vector<size_t> decode_rows_scratch_;
+    std::vector<int> decode_positions_scratch_;
+    std::vector<std::vector<float>> logits_scratch_;
+    std::vector<int32_t> greedy_scratch_, dec_tokens_scratch_, dec_positions_scratch_;
+    std::vector<Qwen4ExpCache *> dec_caches_scratch_;
+    std::vector<float> dec_hidden_scratch_;
+    std::vector<uint8_t> dec_sampled_scratch_;
+    std::vector<int32_t> verify_tokens_scratch_;
+    std::vector<std::vector<int32_t>> verify_drafts_scratch_;
+    std::vector<float> verify_hidden_scratch_, verify_row_logits_scratch_;
+    struct RecallState {
+        bool recall = false;
+        bool tail_armed = false;
+        int restored_pos = 0;
+        int tail_pos = -1;
+        Q4TailPath tail_path = Q4TailPath::Off;
+        Q4TailStage tail_stage = Q4TailStage::Planned;
+        Qwen4ExpSnapshot tail_snap;
+        Qwen4ExpMtpPending tail_mtp;
+        bool tail_mtp_live = false;
+        std::optional<ScopedScoreHook> hook;
+        std::vector<float> scores;
+        int mid_probes = 0, mid_page_ins = 0;
+        double mid_recall_ms = 0.0;
+    };
+    void arm_recall(int slot);
+    void clear_recall(int slot);
+    void maybe_mid_decode_recall(int slot, int retained);
+    void clear_slot_images(int slot);
+    struct SlotImages {
+        ImagePromptHandle payload;
+        Qwen35ImageRows rows;
+        int first_image_begin = -1;
+    };
+    const void * image_owner_ = nullptr;
+    ImageEncoder encode_images_;
+    std::vector<SlotImages> slot_images_;
+    Q4RecallConfig recall_;
+    std::vector<RecallState> recall_state_;
 };
 
 } // namespace luce::common

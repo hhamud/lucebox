@@ -40,6 +40,7 @@
 #include "qwen35moe_ffn.h"
 #include "glue_fusions.h"
 #include "common/chain_rollback_policy.h"
+#include "common/lora.h"
 #include "common/batching/paged_kv_pool.h"
 #include "common/kv_rotation.h"
 #include "common/kvflash_query_capture.h"
@@ -57,31 +58,6 @@
 
 namespace luce::common {
 
-// ─── Local qwen35 constants (from the GGUF, hardcoded for this model) ─
-// These complement the LUCE_* macros in luce.h with qwen35-specific
-// hparams that differ from the draft (which uses plain Qwen3 dims).
-namespace q35 {
-constexpr int N_HEAD        = 24;
-constexpr int N_HEAD_KV     = 4;
-constexpr int HEAD_DIM      = 256;   // key_length == value_length
-constexpr int Q_DIM         = N_HEAD * HEAD_DIM;    // 6144
-constexpr int KV_DIM        = N_HEAD_KV * HEAD_DIM; // 1024
-constexpr int FFN_DIM       = 17408;
-
-constexpr int SSM_D_INNER   = 6144;
-constexpr int SSM_D_STATE   = 128;
-constexpr int SSM_DT_RANK   = 48;
-constexpr int SSM_N_GROUP   = 16;
-constexpr int SSM_CONV_KERN = 4;
-
-// Derived
-constexpr int HEAD_V_DIM    = SSM_D_INNER / SSM_DT_RANK;  // 128
-constexpr int HEAD_K_DIM    = SSM_D_STATE;                // 128
-constexpr int CONV_CHANNELS = SSM_D_INNER + 2 * SSM_N_GROUP * SSM_D_STATE; // 6144 + 2*16*128 = 10240
-
-constexpr float EPS         = 1e-6f;
-constexpr float ROPE_THETA  = 10000000.0f;
-}  // namespace q35
 
 // CUDA and ROCm share ggml's CUDA backend interface. Tensor-parallel caches
 // use a meta backend, so inspect every rank-local backend before enabling ops
@@ -1099,8 +1075,10 @@ bool ensure_ssm_snapshot(TargetCache & c, ggml_backend_t backend) {
 
 // gate|up stack (glue_fusions.h): whether this layer's FFN
 // runs one GEMM over the loader's ffn_gate|ffn_up stack at this width.
-static bool glue_gate_up_stack(const TargetLayer & L, ggml_backend_t backend, int n_tokens) {
+static bool glue_gate_up_stack(const TargetWeights & w, const TargetLayer & L,
+                               ggml_backend_t backend, int n_tokens) {
     if (!luce::qwen35::glue::gate_up_stack_on()) return false;
+    if (w.lora && (w.lora->has(L.w_gate) || w.lora->has(L.w_up))) return false;
     luce::qwen35::glue::GateUpFacts f;
     f.stacked = L.ffn_gate_up != nullptr && L.w_gate != nullptr;
     f.unit_scales = L.w_gate_s == 1.0f && L.w_up_s == 1.0f;
@@ -1113,6 +1091,7 @@ static bool glue_gate_up_stack(const TargetLayer & L, ggml_backend_t backend, in
 }
 
 static ggml_tensor * build_swiglu_ffn(ggml_context * ctx, ggml_tensor * cur,
+                                      const TargetWeights & w,
                                       const TargetLayer & L, bool stack_gate_up = false) {
     if (stack_gate_up) {
         // gate|up stack: one GEMM over the zero-copy
@@ -1126,22 +1105,26 @@ static ggml_tensor * build_swiglu_ffn(ggml_context * ctx, ggml_tensor * cur,
         const size_t e = ggml_element_size(gu_all);
         ggml_tensor * gate = ggml_view_2d(ctx, gu_all, n_ff, gu_all->ne[1], gu_all->nb[1], 0);
         ggml_tensor * up   = ggml_view_2d(ctx, gu_all, n_ff, gu_all->ne[1], gu_all->nb[1], (size_t) n_ff * e);
-        return apply_scale2(ctx, ggml_mul_mat(ctx, L.w_down, ggml_swiglu_split(ctx, gate, up)), L.w_down_s);
+        ggml_tensor * gu   = ggml_swiglu_split(ctx, gate, up);
+        ggml_tensor * down = apply_scale2(ctx, ggml_mul_mat(ctx, L.w_down, gu), L.w_down_s);
+        return lora_apply(ctx, w.lora.get(), L.w_down, gu, down);
     }
     ggml_tensor * gate = ggml_mul_mat(ctx, L.w_gate, cur);   // [inter, n_tokens]
     ggml_tensor * up   = ggml_mul_mat(ctx, L.w_up, cur);
+    const bool has_ffn_lora = w.lora && (w.lora->has(L.w_gate) || w.lora->has(L.w_up));
     ggml_tensor * gu;
-    if (L.w_gate_s == 1.0f && L.w_up_s == 1.0f) {
+    if (L.w_gate_s == 1.0f && L.w_up_s == 1.0f && !has_ffn_lora) {
         // GLU node right after the two matmuls: the CUDA/HIP backend fuses
         // mul_mat(gate) + mul_mat(up) + swiglu into a single vector kernel
         // for single-token decode.
         gu = ggml_swiglu_split(ctx, gate, up);
     } else {
-        gate = ggml_silu(ctx, apply_scale2(ctx, gate, L.w_gate_s));
-        up   = apply_scale2(ctx, up, L.w_up_s);
-        gu   = ggml_mul(ctx, gate, up);
+        gate = lora_apply(ctx, w.lora.get(), L.w_gate, cur, apply_scale2(ctx, gate, L.w_gate_s));
+        up   = lora_apply(ctx, w.lora.get(), L.w_up,   cur, apply_scale2(ctx, up,   L.w_up_s));
+        gu   = ggml_mul(ctx, ggml_silu(ctx, gate), up);
     }
-    return apply_scale2(ctx, ggml_mul_mat(ctx, L.w_down, gu), L.w_down_s);                  // [hidden, n_tokens]
+    ggml_tensor * down = apply_scale2(ctx, ggml_mul_mat(ctx, L.w_down, gu), L.w_down_s);     // [hidden, n_tokens]
+    return lora_apply(ctx, w.lora.get(), L.w_down, gu, down);
 }
 
 // Full-attention block (matches llama.cpp's build_layer_attn for qwen35)
@@ -1204,7 +1187,9 @@ static ggml_tensor * build_full_attn_block(
     const int n_head_kv = w.n_head_kv;
     const int q_dim = head_dim * n_head;
     // ── Q projection (packed Q || gate), shape [2*q_dim, n_tokens]
-    ggml_tensor * QG = apply_scale2(ctx, ggml_mul_mat(ctx, L.wq, cur), L.wq_s);
+    ggml_tensor * QG = lora_apply(
+        ctx, w.lora.get(), L.wq, cur,
+        apply_scale2(ctx, ggml_mul_mat(ctx, L.wq, cur), L.wq_s));
     // Reshape to [head_dim*2, n_head, n_tokens] so we can view the Q and gate halves
     QG = ggml_reshape_3d(ctx, QG, head_dim * 2, n_head, n_tokens);
 
@@ -1226,8 +1211,12 @@ static ggml_tensor * build_full_attn_block(
     gate = ggml_cont_2d(ctx, gate, q_dim, n_tokens);  // [q_dim, n_tokens]
 
     // ── K and V projections
-    ggml_tensor * Kcur = apply_scale2(ctx, ggml_mul_mat(ctx, L.wk, cur), L.wk_s);
-    ggml_tensor * Vcur = apply_scale2(ctx, ggml_mul_mat(ctx, L.wv, cur), L.wv_s);
+    ggml_tensor * Kcur = lora_apply(
+        ctx, w.lora.get(), L.wk, cur,
+        apply_scale2(ctx, ggml_mul_mat(ctx, L.wk, cur), L.wk_s));
+    ggml_tensor * Vcur = lora_apply(
+        ctx, w.lora.get(), L.wv, cur,
+        apply_scale2(ctx, ggml_mul_mat(ctx, L.wv, cur), L.wv_s));
 
     Kcur = ggml_reshape_3d(ctx, Kcur, head_dim, n_head_kv, n_tokens);
     Kcur = rms_norm_mul(ctx, Kcur, L.k_norm, w.rms_eps);
@@ -1534,8 +1523,8 @@ static ggml_tensor * build_full_attn_block(
     attn = ggml_mul(ctx, attn, gate_sig);
 
     // ── Output projection
-    attn = apply_scale2(ctx, ggml_mul_mat(ctx, L.wo, attn), L.wo_s);
-    return attn;
+    ggml_tensor * attn_proj = apply_scale2(ctx, ggml_mul_mat(ctx, L.wo, attn), L.wo_s);
+    return lora_apply(ctx, w.lora.get(), L.wo, attn, attn_proj);
 }
 
 // Gated DeltaNet block using the fused ggml_gated_delta_net primitive.
@@ -1663,7 +1652,10 @@ static ggml_tensor * build_delta_net_block(
     // qkv_2d is then a strided column view of the stacked result.
     ggml_tensor * qkv_2d = nullptr;
     ggml_tensor * z = nullptr;
-    const bool stacked_qkv_z = L.wqkv_z && L.wqkv_s == 1.0f && L.wqkv_gate_s == 1.0f;
+    const bool has_qkv_z_lora =
+        w.lora && (w.lora->has(L.wqkv) || w.lora->has(L.wqkv_gate));
+    const bool stacked_qkv_z =
+        L.wqkv_z && L.wqkv_s == 1.0f && L.wqkv_gate_s == 1.0f && !has_qkv_z_lora;
     if (stacked_qkv_z) {
         const int64_t n_z = L.wqkv_gate->ne[1];
         ggml_tensor * qkvz = ggml_mul_mat(ctx, L.wqkv_z, cur);   // [n_z + conv_channels, n_tokens]
@@ -1671,8 +1663,10 @@ static ggml_tensor * build_delta_net_block(
         z      = ggml_view_2d(ctx, qkvz, n_z, n_tokens, qkvz->nb[1], 0);
         qkv_2d = ggml_view_2d(ctx, qkvz, conv_channels, n_tokens, qkvz->nb[1], (size_t)n_z * e);
     } else {
-        qkv_2d = apply_scale2(ctx, ggml_mul_mat(ctx, L.wqkv, cur), L.wqkv_s);
-        z      = apply_scale2(ctx, ggml_mul_mat(ctx, L.wqkv_gate, cur), L.wqkv_gate_s);
+        qkv_2d = lora_apply(ctx, w.lora.get(), L.wqkv, cur,
+                            apply_scale2(ctx, ggml_mul_mat(ctx, L.wqkv, cur), L.wqkv_s));
+        z      = lora_apply(ctx, w.lora.get(), L.wqkv_gate, cur,
+                            apply_scale2(ctx, ggml_mul_mat(ctx, L.wqkv_gate, cur), L.wqkv_gate_s));
     }
 
     // beta  = ssm_beta @ cur           [dt_rank, n_tokens]
@@ -1681,15 +1675,20 @@ static ggml_tensor * build_delta_net_block(
     ggml_tensor * beta_2d = nullptr;
     ggml_tensor * alpha_2d = nullptr;
     ggml_tensor * ba = nullptr;
-    const bool stacked_ba = L.ssm_ba && L.ssm_beta_s == 1.0f && L.ssm_alpha_s == 1.0f;
+    const bool has_ba_lora =
+        w.lora && (w.lora->has(L.ssm_beta) || w.lora->has(L.ssm_alpha));
+    const bool stacked_ba =
+        L.ssm_ba && L.ssm_beta_s == 1.0f && L.ssm_alpha_s == 1.0f && !has_ba_lora;
     if (stacked_ba) {
         ba = ggml_mul_mat(ctx, L.ssm_ba, cur);     // [2 * dt_rank, n_tokens]
         const size_t e = ggml_element_size(ba);
         beta_2d = contig(ggml_view_2d(ctx, ba, num_v_heads, n_tokens, ba->nb[1], 0));
         alpha_2d = contig(ggml_view_2d(ctx, ba, num_v_heads, n_tokens, ba->nb[1], (size_t)num_v_heads * e));
     } else {
-        beta_2d = apply_scale2(ctx, ggml_mul_mat(ctx, L.ssm_beta, cur), L.ssm_beta_s);
-        alpha_2d = apply_scale2(ctx, ggml_mul_mat(ctx, L.ssm_alpha, cur), L.ssm_alpha_s);
+        beta_2d = lora_apply(ctx, w.lora.get(), L.ssm_beta, cur,
+                             apply_scale2(ctx, ggml_mul_mat(ctx, L.ssm_beta, cur), L.ssm_beta_s));
+        alpha_2d = lora_apply(ctx, w.lora.get(), L.ssm_alpha, cur,
+                              apply_scale2(ctx, ggml_mul_mat(ctx, L.ssm_alpha, cur), L.ssm_alpha_s));
     }
 
     // Fused kernels (single-sequence chain path only): the conv step and the
@@ -2375,7 +2374,9 @@ after_delta_net:
     for (int si = 1; si < n_segs; si++) {
         flat_all = ggml_concat(ctx, flat_all, flat[(size_t)si], 1);
     }
-    ggml_tensor * out = apply_scale2(ctx, ggml_mul_mat(ctx, L.ssm_out, flat_all), L.ssm_out_s);
+    ggml_tensor * out = lora_apply(
+        ctx, w.lora.get(), L.ssm_out, flat_all,
+        apply_scale2(ctx, ggml_mul_mat(ctx, L.ssm_out, flat_all), L.ssm_out_s));
     out = ggml_reshape_2d(ctx, out, w.n_embd, n_tokens);
     return out;
 }
@@ -2410,7 +2411,7 @@ static ggml_tensor * build_single_layer(
     const TargetLayer & L = w.layers[layer_idx];
     const bool is_attn = (((layer_idx + 1) % w.full_attention_interval) == 0);
 
-    const int * CAPTURE_LAYERS = w.capture_layer_ids;
+    const int * CAPTURE_LAYERS = w.capture_layer_ids.data();
     const int N_CAPTURE = w.n_capture_layers;
 
     ggml_tensor * inp_f32 = graph_tensor_f32(ctx, inp);
@@ -2465,7 +2466,7 @@ static ggml_tensor * build_single_layer(
     ggml_tensor * moe_selected = nullptr;
     ggml_tensor * ffn  = L.ffn_gate_inp
         ? build_qwen35moe_ffn(ctx, post, w, L, &moe_selected)
-        : build_swiglu_ffn(ctx, post, L, glue_gate_up_stack(L, cache.backend, (int) post->ne[1]));
+        : build_swiglu_ffn(ctx, post, w, L, glue_gate_up_stack(w, L, cache.backend, (int) post->ne[1]));
     if (moe_selected_out) {
         *moe_selected_out = moe_selected;
     }
@@ -2542,7 +2543,7 @@ QwenGraphOutputs build_qwen35_graph_causal(
     }
 
     // DFlash target layer IDs for feature capture (from TargetWeights config).
-    const int * CAPTURE_LAYERS = w.capture_layer_ids;
+    const int * CAPTURE_LAYERS = w.capture_layer_ids.data();
     const int N_CAPTURE = w.n_capture_layers;
 
     const int hidden = w.n_embd;
@@ -2618,12 +2619,20 @@ QwenGraphOutputs build_qwen35_graph_causal(
                     (size_t)fa_idx * cache.q_cap->nb[2]);
                 ggml_build_forward_expand(gf, ggml_cpy(ctx, src, dst));
                 if (in.q_capture_all && cache.q_cap_all) {
-                    // The last T tokens' Q (T = min(n_tokens, capacity)),
-                    // [head_dim, T, n_head] into plane fa_idx of q_cap_all.
-                    const int T = std::min<int>(n_tokens, cache.q_cap_all_tokens);
+                    // The last T tokens' Q (or explicit slice [start, start+count) for
+                    // concurrent ragged prefill), [head_dim, T, n_head] into plane fa_idx.
+                    const bool sliced = in.q_capture_all_start >= 0 &&
+                        in.q_capture_all_count > 0 &&
+                        in.q_capture_all_start < n_tokens;
+                    const int T = sliced
+                        ? std::min<int>(in.q_capture_all_count,
+                                        std::min<int>(n_tokens - in.q_capture_all_start,
+                                                      cache.q_cap_all_tokens))
+                        : std::min<int>(n_tokens, cache.q_cap_all_tokens);
+                    const int q_off = sliced ? in.q_capture_all_start : (n_tokens - T);
                     ggml_tensor * qs = ggml_cont(ctx, ggml_view_3d(ctx, q_fa,
                         q_fa->ne[0], T, q_fa->ne[2], q_fa->nb[1], q_fa->nb[2],
-                        (size_t)(n_tokens - T) * q_fa->nb[1]));
+                        (size_t)q_off * q_fa->nb[1]));
                     ggml_tensor * qd = ggml_view_3d(ctx, cache.q_cap_all,
                         cache.q_cap_all->ne[0], T, cache.q_cap_all->ne[2],
                         cache.q_cap_all->nb[1], cache.q_cap_all->nb[2],
@@ -2735,7 +2744,7 @@ QwenGraphOutputs build_qwen35_graph_causal(
         ggml_tensor * ffn = L.ffn_gate_inp
             ? build_qwen35moe_ffn(ctx, post, w, L,
                                   in.capture_moe_router ? &moe_selected : nullptr)
-            : build_swiglu_ffn(ctx, post, L, glue_gate_up_stack(L, cache.backend, (int) post->ne[1]));
+            : build_swiglu_ffn(ctx, post, w, L, glue_gate_up_stack(w, L, cache.backend, (int) post->ne[1]));
         if (in.capture_moe_router && moe_selected) {
             ggml_set_output(moe_selected);
             og_early.moe_selected[(size_t)il] = moe_selected;
@@ -2831,7 +2840,7 @@ QwenGraphOutputs build_qwen35_graph_causal(
                                (size_t)(n_tokens - in.logits_tail_rows) *
                                    out->nb[1]);
         }
-        logits = ggml_mul_mat(ctx, w.output, out);
+        logits = lora_mul_mat(ctx, w.lora.get(), w.output, out);
         ggml_set_name(logits, "logits");
         ggml_build_forward_expand(gf, logits);
     } else if (!w.output) {
@@ -3481,7 +3490,7 @@ void copy_paged_tensor(
         ggml_tensor * dense, ggml_tensor * paged,
         const std::vector<uint32_t> & blocks,
         int block_size, int tokens, PagedCopyDirection direction,
-        size_t start_block = 0) {
+        size_t start_block = 0, int dense_row_offset = 0) {
     const size_t block_count = blocks_for_prefix(tokens, block_size);
     for (int head = 0; head < (int)paged->ne[2]; ++head) {
         for (size_t logical = start_block; logical < block_count;) {
@@ -3497,7 +3506,7 @@ void copy_paged_tensor(
                 (size_t)head * paged->nb[2] + paged_row * paged->nb[1];
             const size_t dense_offset =
                 (size_t)head * dense->nb[2] +
-                (size_t)logical_row * dense->nb[1];
+                (size_t)(logical_row - dense_row_offset) * dense->nb[1];
             if (direction == PagedCopyDirection::gather) {
                 transfer.d2h(paged, paged_offset,
                              (char *)dense->data + dense_offset, bytes);
@@ -3603,20 +3612,22 @@ bool paged_snapshot_matches(
          kv.attn_v_snap.size() != cache.attn_v.size())) return false;
 
     for (size_t i = 0; i < cache.attn_k.size(); ++i) {
+        if (!check_kv_tensors) continue;
         const bool present = cache.attn_k[i] != nullptr;
         if (present &&
             (!paged_rows_fit(cache.attn_k[i], blocks, block_size, tokens) ||
              !paged_rows_fit(cache.attn_v[i], blocks, block_size, tokens))) {
             return false;
         }
-        if (!check_kv_tensors) continue;
         if ((kv.attn_k_snap[i] != nullptr) != present ||
             (kv.attn_v_snap[i] != nullptr) != present) return false;
+        const int expected_rows = kv.kv_start > 0 ? (tokens - kv.kv_start) : tokens;
         if (present &&
-            (!paged_tensor_layout_matches(
-                 kv.attn_k_snap[i], cache.attn_k[i], tokens, kv_from != nullptr) ||
+            (expected_rows <= 0 ||
              !paged_tensor_layout_matches(
-                 kv.attn_v_snap[i], cache.attn_v[i], tokens, kv_from != nullptr))) {
+                 kv.attn_k_snap[i], cache.attn_k[i], expected_rows, kv_from != nullptr) ||
+             !paged_tensor_layout_matches(
+                 kv.attn_v_snap[i], cache.attn_v[i], expected_rows, kv_from != nullptr))) {
             return false;
         }
     }
@@ -3671,7 +3682,8 @@ bool snapshot_paged_target_cache(
         int block_size,
         int token_count,
         PrefixSnapshot & snap,
-        const PrefixSnapshot * base_kv) {
+        const PrefixSnapshot * base_kv,
+        size_t pinned_full_blocks) {
     if (!cache.backend || cache.n_seq_slots < 1 || seq_slot < 0 ||
         seq_slot >= cache.n_seq_slots || token_count <= 0 ||
         token_count > cache.max_ctx || block_size <= 0 ||
@@ -3680,16 +3692,24 @@ bool snapshot_paged_target_cache(
         set_last_error("snapshot_paged_target_cache: invalid arguments");
         return false;
     }
+    const bool force_state_only = (pinned_full_blocks == std::numeric_limits<size_t>::max());
+    const size_t full_blocks = (size_t)(token_count / block_size);
+    const size_t skip_full = force_state_only ? 0 : std::min(pinned_full_blocks, full_blocks);
+    const int kv_start_row = (int)(skip_full * (size_t)block_size);
+    const int kv_rows = force_state_only ? 0 : (token_count - kv_start_row);
+    const bool skip_kv = force_state_only || (kv_rows <= 0);
     const bool needs_alloc = !snap.ctx ||
         snap.layout != PrefixSnapshot::Layout::paged ||
         snap.cur_pos != token_count ||
+        snap.kv_start != kv_start_row ||
+        snap.state_only != skip_kv ||
         snap.attn_k_snap.size() != cache.attn_k.size() ||
         snap.attn_v_snap.size() != cache.attn_v.size() ||
         snap.ssm_state_snap.size() != cache.ssm_state.size() ||
         snap.conv_state_snap.size() != cache.conv_state.size();
     if (needs_alloc) {
         free_prefix_snapshot(snap);
-        if (!create_paged_snapshot_layout(cache, token_count, snap)) {
+        if (!create_paged_snapshot_layout(cache, skip_kv ? 1 : kv_rows, snap, skip_kv)) {
             set_last_error("paged PrefixSnapshot ggml_init failed");
             return false;
         }
@@ -3701,9 +3721,11 @@ bool snapshot_paged_target_cache(
             return false;
         }
     }
+    snap.kv_start = kv_start_row;
+    snap.state_only = skip_kv;
 
     if (!paged_snapshot_matches(
-            cache, snap, block_table, block_size, token_count)) {
+            cache, snap, block_table, block_size, token_count, nullptr, !skip_kv)) {
         set_last_error("paged snapshot layout mismatch");
         free_prefix_snapshot(snap);
         return false;
@@ -3712,7 +3734,7 @@ bool snapshot_paged_target_cache(
     // If an existing host-RAM paged ancestor snapshot covers [0 .. base_blocks * block_size),
     // DMA only the delta tail blocks from GPU and overlap host-RAM memcpy of the shared prefix.
     size_t base_blocks = 0;
-    if (base_kv && base_kv != &snap && base_kv->ctx &&
+    if (kv_start_row == 0 && base_kv && base_kv != &snap && base_kv->ctx && base_kv->kv_start == 0 &&
         base_kv->layout == PrefixSnapshot::Layout::paged && !base_kv->state_only &&
         base_kv->cur_pos > 0 && base_kv->cur_pos < token_count &&
         base_kv->kv_k_type == cache.kv_k_type &&
@@ -3744,16 +3766,19 @@ bool snapshot_paged_target_cache(
     // shared prefix blocks before finishing the final pinned slot.
     {
         auto xfer = cache.pinned_transfer.scope(cache.backend);
-        for (size_t i = 0; i < cache.attn_k.size(); ++i) {
-            if (!cache.attn_k[i]) continue;
-            copy_paged_tensor(
-                cache.pinned_transfer, snap.attn_k_snap[i], cache.attn_k[i],
-                block_table, block_size, token_count,
-                PagedCopyDirection::gather, base_blocks);
-            copy_paged_tensor(
-                cache.pinned_transfer, snap.attn_v_snap[i], cache.attn_v[i],
-                block_table, block_size, token_count,
-                PagedCopyDirection::gather, base_blocks);
+        if (!skip_kv) {
+            const size_t gather_start = kv_start_row > 0 ? skip_full : base_blocks;
+            for (size_t i = 0; i < cache.attn_k.size(); ++i) {
+                if (!cache.attn_k[i]) continue;
+                copy_paged_tensor(
+                    cache.pinned_transfer, snap.attn_k_snap[i], cache.attn_k[i],
+                    block_table, block_size, token_count,
+                    PagedCopyDirection::gather, gather_start, kv_start_row);
+                copy_paged_tensor(
+                    cache.pinned_transfer, snap.attn_v_snap[i], cache.attn_v[i],
+                    block_table, block_size, token_count,
+                    PagedCopyDirection::gather, gather_start, kv_start_row);
+            }
         }
         for (size_t i = 0; i < cache.ssm_state.size(); ++i) {
             if (!cache.ssm_state[i]) continue;
@@ -3803,11 +3828,12 @@ bool replace_paged_target_cache(
         int token_count,
         PrefixSnapshot & destination,
         PrefixSnapshot * displaced,
-        const PrefixSnapshot * base_kv) {
+        const PrefixSnapshot * base_kv,
+        size_t pinned_full_blocks) {
     PrefixSnapshot candidate;
     if (!snapshot_paged_target_cache(
             cache, seq_slot, block_table, block_size, token_count,
-            candidate, base_kv)) {
+            candidate, base_kv, pinned_full_blocks)) {
         free_prefix_snapshot(candidate);
         return false;
     }
@@ -3861,6 +3887,11 @@ bool restore_paged_target_cache(
         kv_from = nullptr;
     }
     const PrefixSnapshot & kv = kv_from ? *kv_from : snap;
+    if (need_kv_copy && kv.kv_start > 0 &&
+        (int)(skip_blocks * (size_t)block_size) < kv.kv_start) {
+        set_last_error("restore_paged_target_cache: UMA pinned prefix blocks evicted");
+        return false;
+    }
     if (block_table.size() < total_blocks ||
         !paged_snapshot_matches(
             cache, snap, block_table, block_size, snap.cur_pos, kv_from,
@@ -3876,11 +3907,11 @@ bool restore_paged_target_cache(
                 copy_paged_tensor(
                     cache.pinned_transfer, kv.attn_k_snap[i], cache.attn_k[i],
                     block_table, block_size, snap.cur_pos,
-                    PagedCopyDirection::scatter, skip_blocks);
+                    PagedCopyDirection::scatter, skip_blocks, kv.kv_start);
                 copy_paged_tensor(
                     cache.pinned_transfer, kv.attn_v_snap[i], cache.attn_v[i],
                     block_table, block_size, snap.cur_pos,
-                    PagedCopyDirection::scatter, skip_blocks);
+                    PagedCopyDirection::scatter, skip_blocks, kv.kv_start);
             }
         }
         for (size_t i = 0; i < cache.ssm_state.size(); ++i) {

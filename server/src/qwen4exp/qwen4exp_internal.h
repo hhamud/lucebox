@@ -10,7 +10,9 @@
 #include "qwen4exp_mtp.h"
 #include "ggml-cuda.h"
 #include "common/gguf_mmap.h"
+#include "common/lora.h"
 #include "common/moe_hybrid_routing_stats.h"
+#include "common/parallel_upload.h"
 #include "qwen4exp_hot.h"
 
 #include <cstdint>
@@ -121,6 +123,10 @@ public:
     // `n_threads` bounds the pread worker pool.
     bool open(const std::string & path, const char * tensor_name,
               int n_threads, std::string & out_error);
+    // Open directly from pre-resolved GGUF tensor metadata without re-parsing the shard.
+    bool open_at(const std::string & path, size_t file_offset, int64_t head_dim,
+                 int64_t n_rows, ggml_type type, size_t file_size,
+                 int n_threads, std::string & out_error);
     void close();
 
     bool available() const { return fd_ >= 0; }
@@ -143,20 +149,67 @@ private:
     int64_t          head_dim_    = 0;
     int              n_threads_   = 4;
     mutable std::mutex io_mutex_;   // guards the Windows seek+read pair
-    ggml_type        type_        = GGML_TYPE_COUNT;
     ggml_to_float_t  to_float_    = nullptr;
 };
 
-// Small target-resident constants derived from the weights: the raw-gate parameters, QSA's head weights and the
-// hot-expert lookup tables. Each group opens a no-alloc context, creates its tensors and commits them as one weights
-// buffer; a group of views into the weight buffer is opened and never committed. free() releases every group.
+// Small derived constants built from the weights: target-resident tensors (raw-gate parameters, QSA's head weights,
+// hot-expert lookup tables) and expert-device tensors that survive a target release (output_tail, static read-ahead
+// routers). Each group opens a no-alloc context, creates its tensors and commits them as one weights buffer; a group
+// of views into the weight buffer is opened and never committed. free() releases every group.
 class Qwen4ExpDerived {
 public:
     ggml_context * open(size_t n_tensors);
     bool commit(ggml_backend_t backend);   // false: the open group is dropped and its tensors are gone
     void free();
+    size_t total_bytes() const;
 private:
     std::vector<std::pair<ggml_context *, ggml_backend_buffer_t>> blocks_;
+};
+
+// Lightweight target-tensor layout retained across a target-only release
+// (`keep_experts=true`) so reinstate skips re-parsing all GGUF shards and
+// re-scanning the 248k-token vocabulary.
+struct Qwen4ExpKeptSpan {
+    size_t        shard         = 0;
+    ggml_tensor * tensor        = nullptr;
+    uint64_t      file_offset   = 0;
+    size_t        file_size     = 0;
+    size_t        buffer_offset = 0;
+};
+
+struct Qwen4ExpKeptGateBaSource {
+    size_t   layer_index  = 0;
+    size_t   dt_shard     = 0;
+    uint64_t dt_offset    = 0;
+    size_t   dt_size      = 0;
+    size_t   a_shard      = 0;
+    uint64_t a_offset     = 0;
+    size_t   a_size       = 0;
+};
+
+struct Qwen4ExpKeptTargetPlan {
+    bool                          valid              = false;
+    std::string                   model_path;
+    std::string                   mtp_override;
+    std::string                   ple_override;
+    int                           mtp_vocab          = 0;
+    int                           target_device      = -1;
+    std::vector<std::string>      shard_paths;
+    std::vector<FileIdentity>     shard_identities;
+    size_t                        allocation_size    = 0;
+    std::vector<Qwen4ExpKeptSpan> target_spans;
+    size_t                        output_shard       = 0;
+    uint64_t                      output_file_offset = 0;
+    size_t                        output_file_size   = 0;
+    std::vector<int32_t>          mtp_vocab_ids;
+    std::vector<Qwen4ExpKeptGateBaSource> gate_ba_sources;
+    bool                          has_ple            = false;
+    std::string                   ple_path;
+    uint64_t                      ple_file_offset    = 0;
+    int64_t                       ple_head_dim       = 0;
+    int64_t                       ple_n_rows         = 0;
+    ggml_type                     ple_type           = GGML_TYPE_COUNT;
+    size_t                        ple_file_size      = 0;
 };
 
 struct Qwen4ExpWeights {
@@ -208,7 +261,12 @@ struct Qwen4ExpWeights {
     ggml_context *             replica_ctx       = nullptr;
     ggml_tensor *              split_hot_lut     = nullptr;
     std::string                ple_source_path;  // actual file backing ple_reader (explicit --ple or discovered shard)
-    Qwen4ExpDerived            derived;   // owns the LUTs, ahead_*, output_tail, qsa_ones, ssm_gate_ba and their views
+    Qwen4ExpDerived            derived;              // target-side derived tensors (qsa_ones, ssm_gate_ba, views, split_hot_lut, hot-dependent ahead_*)
+    Qwen4ExpDerived            expert_derived;       // expert-device persistent derived tensors (output_tail); kept across target release
+    Qwen4ExpDerived            static_ahead_derived; // expert-device static (no-hot) read-ahead routers; kept across target release
+    std::vector<ggml_tensor *> static_ahead_router;
+    std::vector<ggml_tensor *> static_ahead_ids;
+    Qwen4ExpKeptTargetPlan     kept_target_plan;
 
     CpuEmbedder           embedder;
 
@@ -219,6 +277,7 @@ struct Qwen4ExpWeights {
     ggml_tensor * output_hc_up   = nullptr;
 
     std::vector<Qwen4ExpLayer> layers;
+    std::shared_ptr<LoraWeights> lora;  // optional GGUF LoRA adapters (--lora)
 
     // MTP draft head from an MTP sidecar: one full-attention layer (blk.<n_layer>) and the nextn
     // projections; it borrows token_embd/output. mtp_eh_proj is null when no sidecar is loaded.
@@ -229,7 +288,7 @@ struct Qwen4ExpWeights {
     // Draft-only gathered output rows and exact CPU-dequantized embeddings.
     ggml_context * mtp_vocab_ctx = nullptr;
     ggml_backend_buffer_t mtp_vocab_buf = nullptr;
-    ggml_tensor * mtp_output = nullptr, * mtp_embd = nullptr;
+    ggml_tensor * mtp_output = nullptr, * mtp_embd = nullptr, * mtp_vocab_ids_dev = nullptr;
     std::vector<int32_t> mtp_vocab_ids;
 
     // Config (GGUF `qwen4exp.*`).
@@ -282,9 +341,9 @@ struct Qwen4ExpWeights {
     // Lazy reader of per_layer_token_embd, in whichever shard holds it.
     Qwen4ExpPleReader ple_reader;
 
-    int32_t eos_id      = -1;
-    int32_t eos_chat_id = -1;
-    int32_t image_pad_id = -1;  // "<|image_pad|>", for --mmproj image input
+    int32_t eos_id       = -1;
+    int32_t eos_chat_id  = -1;
+    int32_t image_pad_id = -1;
 };
 
 // Clears the MTP sidecar layer and its six projection/head pointers so neither can outlive the ggml_context
@@ -296,7 +355,7 @@ inline void reset_qwen4exp_mtp_fields(Qwen4ExpWeights & w) {
     w.mtp = Qwen4ExpLayer{};
     w.mtp_enorm = w.mtp_hnorm = w.mtp_eh_proj = nullptr;
     w.mtp_head_norm = w.mtp_head_down = w.mtp_head_up = nullptr;
-    w.mtp_output = w.mtp_embd = nullptr;
+    w.mtp_output = w.mtp_embd = w.mtp_vocab_ids_dev = nullptr;
     w.mtp_vocab_ids.clear();
 }
 
@@ -329,7 +388,8 @@ bool load_qwen4exp_gguf(const std::string & path,
                         int concurrency_hint = 1,
                         int ctx_hint = 0,
                         ggml_type kv_type = GGML_TYPE_F16,
-                        Qwen4ExpExpertLayout expert_layout = Qwen4ExpExpertLayout::Auto);
+                        Qwen4ExpExpertLayout expert_layout = Qwen4ExpExpertLayout::Auto,
+                        size_t lora_reserve_bytes = 0);
 
 // Discover an MTP sidecar in the Unsloth
 // layout <repo>/<quant>/<model>.gguf -> <repo>/MTP/mtp-*.gguf is searched. Empty when there is none.
@@ -342,6 +402,44 @@ std::string pick_qwen4exp_mtp_sidecar(std::vector<std::string> names);
 // of the target device).
 void free_qwen4exp_weights(Qwen4ExpWeights & w, bool keep_experts = false);
 // Release the derived constants and clear every pointer into them.
-void free_qwen4exp_derived(Qwen4ExpWeights & w);
+// With keep_experts=true, expert-device derived tensors (output_tail, static ahead_*) survive.
+void free_qwen4exp_derived(Qwen4ExpWeights & w, bool keep_experts = false);
+
+// Build canonical GGUF tensor name -> base ggml_tensor* map for LoRA binding.
+// Omits offloaded 3D expert tensors when w.experts_offloaded() is true so
+// adapters targeting them fail fast cleanly instead of mis-indexing across GPUs.
+std::unordered_map<std::string, const ggml_tensor *> build_qwen4exp_lora_target_map(
+    const Qwen4ExpWeights & w);
+
+inline bool qwen4exp_has_expert_lora(const LoraWeights * lora, const Qwen4ExpLayer & L) {
+    return lora && (lora->has(L.ffn_gate_exps) || lora->has(L.ffn_up_exps) ||
+                    lora->has(L.ffn_down_exps));
+}
+
+inline bool qwen4exp_has_hc_lora(const Qwen4ExpWeights & w) {
+    const LoraWeights * lora = w.lora.get();
+    if (!lora || lora->empty()) return false;
+    if (lora->has(w.output_hc_down) || lora->has(w.output_hc_up)) return true;
+    for (const Qwen4ExpLayer & L : w.layers) {
+        if (lora->has(L.hc_attn_down) || lora->has(L.hc_attn_up) || lora->has(L.hc_attn_inject) ||
+            lora->has(L.hc_ffn_down)  || lora->has(L.hc_ffn_up)  || lora->has(L.hc_ffn_inject)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline bool qwen4exp_has_full_attn_lora(const Qwen4ExpWeights & w) {
+    const LoraWeights * lora = w.lora.get();
+    if (!lora || lora->empty()) return false;
+    for (const Qwen4ExpLayer & L : w.layers) {
+        if (!L.is_full_attention) continue;
+        if (lora->has(L.wq) || lora->has(L.wk) || lora->has(L.wv) || lora->has(L.wo) ||
+            lora->has(L.indexer_q_proj) || lora->has(L.indexer_k_proj)) {
+            return true;
+        }
+    }
+    return false;
+}
 
 }  // namespace luce::common

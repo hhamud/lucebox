@@ -591,6 +591,7 @@ add_library(luce_common STATIC
     src/qwen4exp/qwen4exp_graph.cpp
     src/qwen4exp/qwen4exp_batch_engine.cpp
     src/qwen4exp/qwen4exp_backend.cpp
+    src/qwen4exp/qwen4exp_backend_images.cpp
     src/qwen4exp/qwen4exp_hot.cpp
     src/nemochonk/nemochonk_loader.cpp
     src/nemochonk/nemochonk_cache.cpp
@@ -606,6 +607,7 @@ add_library(luce_common STATIC
     src/inkling2/inkling2_2dsd_draft.cpp
     src/inkling2/inkling2_2dsd_graph.cpp
     src/inkling2/inkling2_2dsd_executor.cpp
+    src/inkling2/inkling2_seq_engine.cpp
     src/inkling2/inkling2_backend.cpp
     src/common/parallel_upload.cpp
     src/draft/draft_gguf_loader.cpp
@@ -663,7 +665,6 @@ add_library(luce_common STATIC
     src/deepseek4/deepseek4_image_policy.cpp
     src/server/image_input.cpp
     src/flashprefill_q8.cpp
-    src/kv_cache.cpp
     src/kv_quant.cpp
     src/delta_net_chunked.cpp
     src/delta_net_specla.cpp
@@ -694,6 +695,7 @@ add_library(luce_common STATIC
     src/common/batching/paged_kv_pool.cpp
     src/common/batching/batch_slot_manager.cpp
     src/common/batching/paged_kv_offload.cpp
+    src/common/batching/kv_slot_residency.cpp
     src/common/layer_split_backend.cpp
     src/common/layer_split_runtime.cpp
     src/qwen35/graph_builders.cpp
@@ -737,6 +739,7 @@ add_library(luce_common STATIC
     src/common/backend_precision.cpp
     src/common/daemon_loop.cpp
     src/common/gguf_inspect.cpp
+    src/common/lora.cpp
     src/common/backend_plan.cpp
     src/common/backend_factory.cpp
     src/common/feature_gate.cpp
@@ -890,8 +893,13 @@ if(LUCE_GPU_BACKEND STREQUAL "hip")
     set_source_files_properties(src/common/specla_commit_cuda.cu
         PROPERTIES LANGUAGE HIP)
     # Fused exact chunk-mass kernel for the KVFlash GPU scorer (Amendment 10); same shared-.cu pattern.
-    target_sources(luce_common PRIVATE src/common/kvflash_fused_mass_cuda.cu)
-    set_source_files_properties(src/common/kvflash_fused_mass_cuda.cu PROPERTIES LANGUAGE HIP)
+    target_sources(luce_common PRIVATE
+        src/common/kvflash_fused_mass_cuda.cu
+        src/common/kvflash_paged_transfer_cuda.cu)
+    set_source_files_properties(
+        src/common/kvflash_fused_mass_cuda.cu
+        src/common/kvflash_paged_transfer_cuda.cu
+        PROPERTIES LANGUAGE HIP)
     # Segment mean-key and adjacent-cosine kernel for the PFlash segment reranker.
     target_sources(luce_common PRIVATE src/pflash/pflash_seg_kcos_cuda.cu)
     set_source_files_properties(src/pflash/pflash_seg_kcos_cuda.cu PROPERTIES LANGUAGE HIP)
@@ -913,7 +921,6 @@ if(LUCE_GPU_BACKEND STREQUAL "hip")
         endif()
         target_sources(luce_common PRIVATE
             src/flashprefill_kernels.hip.cu
-            src/flashprefill_select.cpp
             src/flashprefill.cpp)
         set_source_files_properties(src/flashprefill_kernels.hip.cu
             PROPERTIES LANGUAGE HIP)
@@ -929,11 +936,11 @@ if(LUCE_GPU_BACKEND STREQUAL "hip")
     endif()
 elseif(LUCE_GPU_BACKEND STREQUAL "cuda")
     target_sources(luce_common PRIVATE
-        src/flashprefill_select.cpp
         src/flashprefill.cpp
         src/common/geometric_draft_topk_cuda.cu
         src/common/specla_commit_cuda.cu
         src/common/kvflash_fused_mass_cuda.cu
+        src/common/kvflash_paged_transfer_cuda.cu
         src/pflash/pflash_seg_kcos_cuda.cu)
     # PUBLIC so consumers (e.g. the test_dflash executable) also see the macro
     # and take the GPU draft top-K path instead of the CPU fallback. Same macro
@@ -983,7 +990,6 @@ elseif(LUCE_GPU_BACKEND STREQUAL "cuda")
         target_sources(luce_common PRIVATE
             src/flashprefill_kernels.cu)
         target_compile_definitions(luce_common PRIVATE
-            LUCE_HAVE_CUDA_WMMA_FLASHPREFILL=1
             LUCE_HAVE_SM80_FLASHPREFILL=1)
         # BF16 WMMA kernels require sm_80+.  Restrict compilation to those
         # arches so nvcc never instantiates m16n16k16 BF16 WMMA on Volta/Pascal.
@@ -993,7 +999,6 @@ elseif(LUCE_GPU_BACKEND STREQUAL "cuda")
     if(_luce_has_sm70)
         target_sources(luce_common PRIVATE src/flashprefill_f16.cu)
         target_compile_definitions(luce_common PRIVATE
-            LUCE_HAVE_CUDA_WMMA_FLASHPREFILL=1
             LUCE_HAVE_VOLTA_FLASHPREFILL=1)
         # F16 WMMA kernels require sm_70+.  Restrict compilation to Volta/Turing
         # so nvcuda::wmma is never instantiated for Pascal (sm_60-69).
@@ -1003,7 +1008,6 @@ elseif(LUCE_GPU_BACKEND STREQUAL "cuda")
     if(_luce_has_sm60)
         target_sources(luce_common PRIVATE src/flashprefill_scalar.cu)
         target_compile_definitions(luce_common PRIVATE
-            LUCE_HAVE_CUDA_SCALAR_FLASHPREFILL=1
             LUCE_HAVE_PASCAL_FLASHPREFILL=1)
         # Best-effort narrowing for CMake versions/toolchains that honor
         # per-source CUDA_ARCHITECTURES; flashprefill_scalar.cu also keeps
@@ -2338,6 +2342,13 @@ if(LUCE_TESTS)
     add_test(NAME test_qwen4exp_carve COMMAND test_qwen4exp_carve)
     set_tests_properties(test_qwen4exp_carve PROPERTIES LABELS cpu)
     list(APPEND _luce_cpu_test_targets test_qwen4exp_carve)
+    add_executable(test_qwen4exp_mrope test/unit/test_qwen4exp_mrope.cpp
+        src/qwen35/qwen35_image_prompt.cpp)
+    target_include_directories(test_qwen4exp_mrope PRIVATE ${LUCE_SRC_INCLUDE_DIRS})
+    target_compile_options(test_qwen4exp_mrope PRIVATE $<$<CXX_COMPILER_ID:GNU,Clang>:-UNDEBUG>)
+    add_test(NAME test_qwen4exp_mrope COMMAND test_qwen4exp_mrope)
+    set_tests_properties(test_qwen4exp_mrope PROPERTIES LABELS cpu)
+    list(APPEND _luce_cpu_test_targets test_qwen4exp_mrope)
 
     add_executable(test_qwen4exp_prefix_cache test/unit/test_qwen4exp_prefix_cache.cpp)
     target_include_directories(test_qwen4exp_prefix_cache PRIVATE ${LUCE_SRC_INCLUDE_DIRS}
@@ -2379,7 +2390,7 @@ if(LUCE_TESTS)
     endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/smoke/smoke_inkling2_forward.cpp")
         add_executable(smoke_inkling2_forward test/smoke/smoke_inkling2_forward.cpp)
-        target_include_directories(smoke_inkling2_forward PRIVATE ${LUCE_SRC_INCLUDE_DIRS})
+        target_include_directories(smoke_inkling2_forward PRIVATE ${LUCE_SRC_INCLUDE_DIRS} ${CMAKE_CURRENT_SOURCE_DIR}/test)
         target_link_libraries(smoke_inkling2_forward PRIVATE luce_common ggml ${LUCE_GGML_BACKEND_TARGET})
     endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/smoke/smoke_qwen4exp_batched.cpp")
@@ -2812,6 +2823,7 @@ if(LUCE_TESTS)
             test/unit/test_model_routing.cpp
             test/unit/test_luce_engine.cpp
             test/unit/test_paged_kv_offload.cpp
+            test/unit/test_kv_slot_residency.cpp
             test/unit/test_anchor_params.cpp
             test/unit/test_derived_scalars.cpp
             test/unit/test_adaptive_spec_width.cpp
@@ -2863,17 +2875,13 @@ if(LUCE_TESTS)
             test/unit/test_pooled_snapshot_blob.cpp
             test/unit/test_kvflash_placement.cpp
             test/unit/test_kvflash_pool_sizing.cpp
-            test/unit/test_kvflash_qk.cpp
             test/unit/test_kvflash_pflash_map.cpp
-            test/unit/test_kvflash_exact_mass.cpp
             test/unit/test_kvflash_fused_mass.cpp
-            test/unit/test_kvflash_gpu_mass.cpp
-            test/unit/test_kvflash_uq.cpp
             test/unit/test_kvflash_pager_recall.cpp
             test/unit/test_kvflash_pager_reselect_fence.cpp
             test/unit/test_kvflash_pager_clean_evict.cpp
             test/unit/test_kvflash_prefill_reselect.cpp
-            test/unit/test_kvflash_m4_reuse.cpp
+            test/unit/test_kvflash_think_rewind.cpp
             test/unit/test_kvflash_pin_preamble.cpp
             test/unit/test_qwen35moe_routing_stats.cpp
             test/unit/test_qwen35moe_expert_placement.cpp
@@ -2882,6 +2890,7 @@ if(LUCE_TESTS)
             test/unit/test_moe_hybrid_storage.cpp
             test/unit/test_meta_buffer_oom.cpp
             test/unit/test_tensor_file_reader.cpp
+            test/unit/test_lora.cpp
             test/unit/test_context_prune.cpp)
         # Swap groups are POSIX only (flock, kill, sockets).
         if(NOT WIN32)

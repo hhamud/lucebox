@@ -232,11 +232,11 @@ The command shape is `luce_server <model.gguf> [options]`. The first positional 
 
 Placement order:
 1. A discrete GPU that holds the model alone.
-2. The model's supported multi-GPU technique when the available devices together hold it: DeepSeek V4/V4.1 expert parallel with `--expert-device`, or layer splitting with `--target-devices` for families with a layer-split adapter.
+2. The model's supported multi-GPU technique when the available devices together hold it: expert parallel (`--expert-device`) for DeepSeek V4/V4.1 (streaming overflow experts from storage when needed), Qwen3.8-Flash-Next / Qwen4 (`qwen4exp`), and Inkling 2 (`inkling2`/`inkling2_loop`), or layer splitting (`--target-devices`) for families with a layer-split adapter.
 3. One available GPU that holds it, discrete first.
 4. For backends with expert offload, the roomiest available GPU.
 
-Otherwise auto stops before loading. It preserves requested single-device features: for example, Qwen paged attention or a vision projector, and Gemma/Laguna speculative decoding, prevent automatic layer splitting. A separately placed DeepSeek vision encoder (`--mmproj-device`) prevents automatic expert parallelism. DeepSeek paged expert parallelism requires a HIP `gfx1201` primary and `gfx1151` secondary. With `--profile`, auto chooses only the device, because a profile is qualified for one topology. On an R9700 + Strix Halo machine, the 91.5 GiB DeepSeek V4 model therefore loads expert parallel on both when both are free, on Strix Halo alone when the R9700 is busy, and not at all when Strix Halo is busy. The expert-parallel choice uses no tuning profile; `--profile ds4-r9700-strix` remains the qualified recipe for that topology.
+Otherwise auto stops before loading. It preserves requested single-device features: for example, Qwen paged attention or a vision projector, and Gemma/Laguna speculative decoding, prevent automatic layer splitting. A separately placed DeepSeek vision encoder (`--mmproj-device`) prevents automatic expert parallelism. DeepSeek paged expert parallelism requires a HIP `gfx1201` primary and `gfx1151` secondary. With an explicit `--profile`, auto chooses only the device, because the profile is qualified for one topology; with an auto-applied default profile, `--target-device auto` leaves out the profile's fixed `--target-device`, `--expert-device`, and `--draft-device` and selects single- or multi-GPU placement from live availability. On an R9700 + Strix Halo machine, the 91.5 GiB DeepSeek V4 model therefore loads expert parallel on both when both are free, on Strix Halo alone when the R9700 is busy, and not at all when Strix Halo is busy. The expert-parallel choice uses no tuning profile unless a default profile applies; `--profile ds4-r9700-strix` remains the qualified recipe for that topology.
 
 With `--target-device auto`, `--draft` and no `--draft-device`, the drafter is loaded on the target's GPU. For a `qwen35` target that auto placed on one GPU, auto first checks that this GPU has enough memory for the model, the drafter and the rollback checkpoints (allocated at the first speculative request). When it does not, and another available GPU has enough memory for the drafter, the drafter is loaded on that GPU and the log reports the choice. This check does not run with `--profile`, a remote drafter, `--paged-attention`, `--pflash` or `--max-concurrency` above 1: there the drafter is loaded on the target's GPU, as before.
 
@@ -286,7 +286,7 @@ DeepSeek's hybrid hot-expert budget reserves the same headroom floor as its post
 |---|---|---|
 | `--target-device <backend:gpu\|auto>` | `auto:0` or `LUCE_TARGET_DEVICE` | Place the target on a CUDA or HIP device. `auto` uses available free memory and the model's supported topology, preserving requested features; see the placement policy above. |
 | `--draft-device <backend:gpu>` | `auto:0` | Place the draft on a CUDA or HIP device. DeepSeek V4 and `--target-device auto` default to the target GPU; auto chooses another GPU for the drafter when the target GPU does not have enough memory (see above). |
-| `--expert-device <backend:gpu>` | none | DeepSeek V4: keep dense work and hot experts on the target and run the remaining routed experts on this GPU in the same process. |
+| `--expert-device <backend:gpu>` | none | DeepSeek V4/V4.1, Qwen3.8-Flash-Next / Qwen4 (`qwen4exp`), and Inkling 2: keep dense work on the target and run routed experts (and overflow KV cache where supported) on this GPU in the same process. |
 | `--target-devices <list>` | one device | Select multiple target devices, such as `cuda:0,cuda:1`. |
 | `--target-split-mode layer\|tensor` | `layer` | Select the multi-GPU target strategy. |
 | `--target-layer-split <weights>` | none | Optional layer-split weights. |
@@ -319,8 +319,8 @@ See the [current six-expert Strix Halo profile](https://www.lucebox.com/blog/dee
 | `--cache-type-k <type>` | model and backend default | K-cache type: `f16`, `bf16`, `q4_0`, `q4_1`, `q5_0`, `q5_1`, `q8_0`, or `tq3_0`. |
 | `--cache-type-v <type>` | model and backend default | V-cache type using the same choices. |
 | `--kvflash <tokens\|auto>` | off | Enable bounded KV residency. |
-| `--kvflash-policy drafter\|lru\|qk` | `drafter` | Choose the KVFlash residency policy. |
-| `--kvflash-tau <N>` | `64` | Drafter-policy reselect interval. |
+| `--kvflash-policy drafter\|lru` | `drafter` | Choose the KVFlash residency policy (`drafter` enables mode 5 PFlash v3 recall on `qwen35`; `lru` disables recall). |
+| `--kvflash-tau <N>` | `64` | Drafter-policy decode reselect interval (used by non-qwen35 models and qwen35 layer-split). |
 | `--prefix-cache-slots <N>` | `32` | In-memory prefix-cache slots; `0` disables. |
 | `--prefix-cache-max-mib <auto\|MiB>` | `auto` | Resident RAM limit for single-sequence prefix snapshots (Qwen and DeepSeek4); `auto` keeps room for three snapshots at `--max-ctx`, at most a quarter of available memory; `0` is unlimited. See [docs/PREFIX_CACHE.md](docs/PREFIX_CACHE.md#configuration). |
 | `--concurrent-prefix-cache-max-mib <MiB>` | auto | Resident RAM limit for copied concurrent paged prefix checkpoints. `auto` sizes it when the scheduler starts: 2 x `--max-concurrency` + 1 checkpoints at `--max-ctx`, at least 4096 MiB (the former default); above that, at most 1/4 of available memory. `0` is unlimited. |
@@ -353,6 +353,27 @@ are allocation caps; no RAM is reserved until a request is suspended.
 
 Linux uses `MemAvailable`, bounded by the current cgroup v2 and its visible
 ancestors' remaining memory limits. Windows uses available physical RAM.
+
+#### How HTTP Unified PFlash v3 cooperates with concurrent KVFlash Mode 5
+
+When concurrent paged serving runs with both `--pflash on` (using the default adaptive
+release profile: `8K` threshold, `0.45→0.24` curve, `seg-reranker.gguf`, and `ViewStore`
+multi-turn recall) and `--kvflash` Mode 5 (`--kvflash-policy drafter` + `TF-Rewind`),
+the two systems split responsibilities cleanly so the `0.8B` drafter never runs twice on
+divergent streams:
+
+1. **Localized prompts (`eff < 0.58`, rewritten by PFlash v3):** HTTP Unified PFlash v3
+   scores and compresses the prompt once on `hip:1` (~3–4× shorter target prefill) while
+   retaining all dropped units in `ViewStore` for Turn-2+ recall and prefix-cache reuse.
+   `Qwen35BatchEngine` skips Mode 5's duplicate `0.8B` drafter pass on compressed prompts
+   and manages KVFlash's VRAM pool directly via **GPU-K2 exact-mass `TF-Rewind`** (~60 ms,
+   zero `hip:1` drafter contention).
+2. **Diffuse prompts (`eff >= 0.58`, served whole via adaptive bypass) or `< 8K` prompts:**
+   The raw prompt is served uncompressed, and Mode 5 + `TF-Rewind` manages KVFlash's
+   lossless Q8 host archive as usual.
+3. **Avoid overriding `--prefill-keep-ratio` / `--prefill-threshold` manually** when using
+   PFlash v3 with KVFlash, as explicit overrides disable `pflash_adaptive_keep` and its
+   automatic diffuse-prompt bypass.
 Unknown memory reporting (including cgroup v1 memory control) disables
 automatic offload; an explicit MiB cap remains available. The resolved byte
 cap is logged at startup and exposed in `/props` under
