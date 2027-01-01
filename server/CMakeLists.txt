@@ -655,6 +655,7 @@ add_library(luce_common STATIC
     src/deepseek4/deepseek4_engram_apply.cpp
     src/deepseek4/deepseek4_snapshot.cpp
     src/deepseek4/deepseek4_roctx.cpp
+    src/deepseek4/deepseek4_residual_dump.cpp
     src/deepseek4/deepseek4_paged_cache.cpp
     src/deepseek4/deepseek4_batch_engine.cpp
     src/deepseek4/deepseek4_backend.cpp

@@ -596,6 +596,7 @@ std::pair<int, int> PrefixCache::lookup_impl(
         cur_pos = group_start;
     }
 
+    std::fprintf(stderr, "[dbg-lookup] entries=%zu limit=%d best_slot=%d best_len=%d\n", entries_.size(), limit, best_slot, best_len);
     if (best_idx >= 0 && record_hit)
         record_inline_hit(best_slot, best_len, prompt_ids.size());
     return {best_slot, best_len};

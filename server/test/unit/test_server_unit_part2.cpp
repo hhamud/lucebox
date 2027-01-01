@@ -1362,6 +1362,91 @@ TEST_CASE(ServerUnitFixture, test_prefix_cache_records_only_validated_restore) {
     unlink(path.c_str());
 }
 
+// Regression: a deep committed entry must win over a shallow head entry
+// for an identical prompt (the 077a/077b case: 160475 committed, retry
+// only reused 590).
+TEST_CASE(ServerUnitFixture, test_prefix_cache_deep_entry_wins_over_shallow_head) {
+    const std::string path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+
+    PrefixCache cache(64, tokenizer);
+    std::vector<int32_t> prompt;
+    prompt.reserve(160475);
+    for (int i = 0; i < 160475; ++i) prompt.push_back((i * 31 + 7) % 50000);
+    cache.confirm_inline_snap(0, 590, prompt);
+    cache.confirm_inline_snap(1, 160475, prompt);
+    const auto hit = cache.lookup_candidate(prompt, (int)prompt.size());
+    TEST_ASSERT(hit.first == 1);
+    TEST_ASSERT(hit.second == 160475);
+    unlink(path.c_str());
+}
+
+// Same, through the reserve+commit path (PrefixCaptureTxn::resolve).
+TEST_CASE(ServerUnitFixture, test_prefix_cache_reserve_commit_deep_entry) {
+    const std::string path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+
+    PrefixCache cache(64, tokenizer);
+    std::vector<int32_t> prompt;
+    prompt.reserve(160475);
+    for (int i = 0; i < 160475; ++i) prompt.push_back((i * 31 + 7) % 50000);
+    cache.confirm_inline_snap(0, 590, prompt);
+    std::vector<int> bounds = {(int)prompt.size() - 1};
+    auto r = cache.reserve_inline_snap(prompt, 0, false, 0, -1, {}, 0, 0, false, -1, &bounds);
+    TEST_ASSERT(r.active());
+    TEST_ASSERT(r.target_cut() == (int)prompt.size() - 1);
+    TEST_ASSERT(r.commit(prompt, 1000));
+    const auto hit = cache.lookup_candidate(prompt, (int)prompt.size());
+    TEST_ASSERT(hit.second == (int)prompt.size() - 1);
+    unlink(path.c_str());
+}
+
+// A second, deeper capture (prompt + generated suffix, post-decode) must
+// not displace the prompt entry as a *hit* for the bare prompt.
+TEST_CASE(ServerUnitFixture, test_prefix_cache_post_decode_deeper_capture) {
+    const std::string path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+
+    PrefixCache cache(64, tokenizer);
+    std::vector<int32_t> prompt(160475);
+    for (int i = 0; i < 160475; ++i) prompt[i] = (i * 31 + 7) % 50000;
+    cache.confirm_inline_snap(0, 590, prompt);
+    cache.confirm_inline_snap(1, 160475, prompt);
+    std::vector<int32_t> longer = prompt;
+    longer.insert(longer.end(), 207, 999);
+    cache.confirm_inline_snap(2, (int)longer.size(), longer);
+    const auto hit = cache.lookup_candidate(prompt, (int)prompt.size());
+    TEST_ASSERT(hit.second == 160475);
+    unlink(path.c_str());
+}
+
+// Admission reserve (forced_cut=590, learned) must not displace the deep
+// entry when it commits a head capture.
+TEST_CASE(ServerUnitFixture, test_prefix_cache_reserve_head_does_not_kill_deep) {
+    const std::string path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+    PrefixCache cache(64, tokenizer);
+    std::vector<int32_t> prompt;
+    for (int i = 0; i < 160475; ++i) prompt.push_back((i * 31 + 7) % 50000);
+    cache.confirm_inline_snap(0, 590, prompt);
+    cache.confirm_inline_snap(1, 160475, prompt);
+    std::vector<int> bounds = {590, (int)prompt.size() - 1};
+    auto r = cache.reserve_inline_snap(prompt, 160475, false, 590, 1, {}, 0, 0, true, -1, &bounds);
+    if (r.active()) {
+        TEST_ASSERT(r.target_cut() == 590);
+        TEST_ASSERT(r.commit(prompt, 1000, true));
+    }
+    const auto hit = cache.lookup_candidate(prompt, (int)prompt.size());
+    TEST_ASSERT(hit.second == 160475);
+    unlink(path.c_str());
+}
+
+
+
 TEST_CASE(ServerUnitFixture, test_prefix_cache_long_first_turn_snapshots_whole_prompt) {
     // reserve_inline_snap reads these once per process; the expectations
     // below are for the defaults, so an exported override skips the case.
@@ -2034,28 +2119,6 @@ TEST_CASE(ServerUnitFixture, test_nemochonk_codec_honors_preserve_reasoning) {
     TEST_ASSERT(out.text().find("[THINK]Keep trailing.[/THINK]Partial") != std::string::npos);
 }
 
-            "\"min_p\":0.0,\"presence_penalty\":1.5,\"repetition_penalty\":1.0},\"preserve_reasoning\":false}");
-    TEST_ASSERT(!card.preserve_reasoning);
-TEST_CASE(ServerUnitFixture, test_preserve_reasoning_model_default_and_kwarg) {
-    ServerConfig config = deepseek_reasoning_test_config();
-    config.arch = "nemochonk";
-    ParsedRequest req;
-    req.max_output = 1000;
-
-    apply_request_reasoning(json::object(), config, req);
-    TEST_ASSERT(req.preserve_thinking == -1);
-
-    config.default_preserve_reasoning = false;
-    apply_request_reasoning(json::object(), config, req);
-    TEST_ASSERT(req.preserve_thinking == 0);
-
-    apply_request_reasoning(
-        {{"chat_template_kwargs", {{"preserve_reasoning", true}}}}, config, req);
-    TEST_ASSERT(req.preserve_thinking == 1);
-    apply_request_reasoning(
-        {{"chat_template_kwargs", {{"preserve_reasoning", false}}}}, config, req);
-    TEST_ASSERT(req.preserve_thinking == 0);
-}
 
 TEST_CASE(ServerUnitFixture, test_nemochonk_codec_parses_mistral_tool_calls) {
     auto codec = make_chat_codec("nemochonk");
@@ -3989,7 +4052,7 @@ TEST_CASE(ServerUnitFixture, test_model_card_parses_sampling_no_thinking) {
             "\"sampling\":{\"temperature\":1.0,\"top_p\":0.95,\"top_k\":20,\"min_p\":0.0,"
             "\"presence_penalty\":0.0,\"repetition_penalty\":1.0},"
             "\"sampling_no_thinking\":{\"temperature\":0.7,\"top_p\":0.8,\"top_k\":20,"
-            "\"min_p\":0.0,\"presence_penalty\":1.5,\"repetition_penalty\":1.0}}");
+            "\"min_p\":0.0,\"presence_penalty\":1.5,\"repetition_penalty\":1.0},\"preserve_reasoning\":false}");
         std::fclose(f);
     }
 
@@ -3997,6 +4060,7 @@ TEST_CASE(ServerUnitFixture, test_model_card_parses_sampling_no_thinking) {
     fs::remove_all(root);
 
     TEST_ASSERT(card.sampling.has_temperature);
+    TEST_ASSERT(!card.preserve_reasoning);
     TEST_ASSERT(std::fabs(card.sampling.temperature - 1.0f) < 1.0e-6f);
 
     TEST_ASSERT(card.sampling_no_thinking.has_temperature);

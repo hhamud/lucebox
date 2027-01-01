@@ -202,6 +202,27 @@ static ServerConfig deepseek_reasoning_test_config() {
     config.effort_tiers.max = 500;
     return config;
 }
+
+TEST_CASE(ServerUnitFixture, test_preserve_reasoning_model_default_and_kwarg) {
+    ServerConfig config = deepseek_reasoning_test_config();
+    config.arch = "nemochonk";
+    ParsedRequest req;
+    req.max_output = 1000;
+
+    apply_request_reasoning(json::object(), config, req);
+    TEST_ASSERT(req.preserve_thinking == -1);
+
+    config.default_preserve_reasoning = false;
+    apply_request_reasoning(json::object(), config, req);
+    TEST_ASSERT(req.preserve_thinking == 0);
+
+    apply_request_reasoning(
+        {{"chat_template_kwargs", {{"preserve_reasoning", true}}}}, config, req);
+    TEST_ASSERT(req.preserve_thinking == 1);
+    apply_request_reasoning(
+        {{"chat_template_kwargs", {{"preserve_reasoning", false}}}}, config, req);
+    TEST_ASSERT(req.preserve_thinking == 0);
+}
 }  // namespace
 
 namespace {

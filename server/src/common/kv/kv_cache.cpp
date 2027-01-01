@@ -36,6 +36,7 @@ KvLease KvCache::match(const KvMatchQuery & query) {
         const auto [inline_slot, inline_len] = index_.lookup_candidate(
             prompt, (int) prompt.size());
         if (inline_slot < 0) break;
+        std::fprintf(stderr, "[dbg-match] candidate slot=%d len=%d used=%d\n", inline_slot, inline_len, (int)checkpoints_.used(Checkpoint::of_cache_slot(inline_slot)));
         if (!checkpoints_.used(Checkpoint::of_cache_slot(inline_slot))) {
             index_.invalidate_inline_snap(inline_slot);
             continue;
