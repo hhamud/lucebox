@@ -253,6 +253,11 @@ struct ServerConfig {
                value == "high" || value == "x-high" || value == "max";
     }
 
+    // Model card default for whether earlier assistant reasoning is kept
+    // in the prompt. false sets a request's preserve_thinking to 0 unless
+    // the request overrides it with chat_template_kwargs.
+    bool default_preserve_reasoning = true;
+
     // Sampler defaults from the model card (spec §3.3). Used to fill
     // values the request body did not specify. has_* fields distinguish
     // "card supplied a value" from "C++ default". HttpServer reads these

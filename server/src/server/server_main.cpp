@@ -2813,6 +2813,8 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
     if (!cli_set.effort_x_high) sconfig.effort_tiers.x_high = card.effort_tiers.x_high;
     if (!cli_set.effort_max)    sconfig.effort_tiers.max    = card.effort_tiers.max;
 
+    sconfig.default_preserve_reasoning = card.preserve_reasoning;
+
     // Sampler defaults — currently no CLI surface; always take from card.
     sconfig.sampler_defaults = card.sampling;
     // Instruct-mode (non-thinking) sampler defaults, if the card supplies

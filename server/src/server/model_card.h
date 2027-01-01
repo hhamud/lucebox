@@ -104,6 +104,12 @@ struct ModelCard {
     // renderer. --chat-codec and --chat-template-file override it.
     std::string       chat_codec;
 
+    // Whether requests that omit chat_template_kwargs.preserve_reasoning /
+    // preserve_thinking keep earlier assistant reasoning in the prompt.
+    // Models whose reasoning replay is a copy-loop trigger (Mistral 5 Nano /
+    // NemoChonk) can set this false; a request can still override it.
+    bool              preserve_reasoning = true;
+
     // Phase-1 ceiling derived from `max_tokens - hard_limit_reply_budget`.
     // Convenience: also the spec's `think_max` quantity (§3.3 formula).
     int think_max_tokens = 15488;

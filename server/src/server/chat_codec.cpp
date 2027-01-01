@@ -2106,7 +2106,9 @@ bool NemochonkCodec::render(const ChatCodecInput & input, RenderedPrompt & out,
         w.control("[/MODEL_SETTINGS]");
         tools_emitted = true;
     };
-    for (const Group & group : groups) {
+    for (size_t gi = 0; gi < groups.size(); ++gi) {
+        const Group & group = groups[gi];
+        const bool trailing_group = gi + 1 == groups.size();
         if (group.role == "system") {
             for (size_t idx : group.ids) {
                 const ChatMessage & msg = messages[idx];
@@ -2136,6 +2138,11 @@ bool NemochonkCodec::render(const ChatCodecInput & input, RenderedPrompt & out,
             for (size_t idx : group.ids) out.messages[idx].turn.end = inst_end;
         } else if (group.role == "assistant") {
             emit_tools_and_settings();
+            // Mistral copies long in-context reasoning when replaying agent
+            // loops; honor chat_template_kwargs.preserve_thinking (or the
+            // model card default) and drop reasoning from completed assistant
+            // groups. A trailing assistant prefill keeps its reasoning.
+            const bool keep_reasoning = input.preserve_thinking != 0 || trailing_group;
             bool nonempty = false;
             for (size_t idx : group.ids) {
                 const ChatMessage & msg = messages[idx];
@@ -2151,7 +2158,8 @@ bool NemochonkCodec::render(const ChatCodecInput & input, RenderedPrompt & out,
             if (group.ids.size() == 1 && input.memory) {
                 const ChatMessage & msg = messages[group.ids[0]];
                 TurnMemory::Turn generated;
-                if (input.memory->lookup(msg, w.context(), generated)) {
+                if (input.memory->lookup(msg, w.context(), generated) &&
+                    (keep_reasoning || !generated.thinking)) {
                     MessageLayout & layout = out.messages[group.ids[0]];
                     layout.turn.begin = w.at();
                     w.generated(generated, msg.content, 0, generated.thinking, layout.content);
@@ -2187,7 +2195,7 @@ bool NemochonkCodec::render(const ChatCodecInput & input, RenderedPrompt & out,
                     const ChatMessage & msg = messages[idx];
                     MessageLayout & layout = out.messages[idx];
                     layout.turn.begin = group_begin;
-                    if (!msg.reasoning_content.empty()) {
+                    if (keep_reasoning && !msg.reasoning_content.empty()) {
                         w.control("[THINK]");
                         w.data(msg.reasoning_content);
                         w.control("[/THINK]");
@@ -2225,7 +2233,7 @@ bool NemochonkCodec::render(const ChatCodecInput & input, RenderedPrompt & out,
                         group_msgs.push_back(&msg);
                         MessageLayout & layout = out.messages[idx];
                         layout.turn.begin = group_begin;
-                        if (!msg.reasoning_content.empty()) {
+                        if (keep_reasoning && !msg.reasoning_content.empty()) {
                             flush_text();
                             Chunk c;
                             c.thinking = true;

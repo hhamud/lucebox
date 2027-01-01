@@ -6597,6 +6597,60 @@ TEST_CASE(ServerUnitFixture, test_nemochonk_codec_renders_mistral_template) {
                 std::string::npos);
 }
 
+TEST_CASE(ServerUnitFixture, test_nemochonk_codec_honors_preserve_reasoning) {
+    auto codec = make_chat_codec("nemochonk");
+    TEST_ASSERT(codec != nullptr);
+    nlohmann::ordered_json tools = nlohmann::ordered_json::array({
+        {{"type", "function"},
+         {"function", {
+             {"name", "bash"},
+             {"parameters", {{{"type", "object"}, {"properties", {{"command", {{"type", "string"}}}}}}}},
+         }}},
+    });
+    std::vector<ChatMessage> msgs = {
+        {"user", "Do it", ""},
+        {"assistant", "", ""},
+        {"tool", "tool output", "call_1"},
+        {"user", "Next", ""},
+    };
+    msgs[1].reasoning_content = "Old secret reasoning.";
+    msgs[1].content = "Calling.";
+    msgs[1].tool_calls = {{"call_1", "bash", nlohmann::ordered_json({{"command", "ls"}})}};
+
+    ChatCodecInput input;
+    input.messages = &msgs;
+    input.tools = &tools;
+    input.enable_thinking = true;
+    input.add_generation_prompt = true;
+    RenderedPrompt out;
+    std::string error;
+
+    input.preserve_thinking = 0;
+    TEST_ASSERT_MSG(codec->render(input, out, error), error);
+    TEST_ASSERT(out.text().find("Old secret reasoning.") == std::string::npos);
+    TEST_ASSERT(out.text().find("Calling.[TOOL_CALLS]bash[ARGS]") != std::string::npos);
+
+    // Default (-1) keeps the template's preserving behavior.
+    input.preserve_thinking = -1;
+    TEST_ASSERT_MSG(codec->render(input, out, error), error);
+    TEST_ASSERT(out.text().find("[THINK]Old secret reasoning.[/THINK]Calling.") != std::string::npos);
+
+    // A trailing assistant prefill still keeps its reasoning.
+    std::vector<ChatMessage> trailing = {
+        {"user", "Continue", ""},
+        {"assistant", "Partial", ""},
+    };
+    trailing[1].reasoning_content = "Keep trailing.";
+    ChatCodecInput t_in;
+    t_in.messages = &trailing;
+    t_in.tools = &tools;
+    t_in.enable_thinking = true;
+    t_in.add_generation_prompt = true;
+    t_in.preserve_thinking = 0;
+    TEST_ASSERT_MSG(codec->render(t_in, out, error), error);
+    TEST_ASSERT(out.text().find("[THINK]Keep trailing.[/THINK]Partial") != std::string::npos);
+}
+
 TEST_CASE(ServerUnitFixture, test_nemochonk_codec_parses_mistral_tool_calls) {
     auto codec = make_chat_codec("nemochonk");
     TEST_ASSERT(codec != nullptr);
@@ -8536,7 +8590,7 @@ TEST_CASE(ServerUnitFixture, test_model_card_parses_sampling_no_thinking) {
             "\"sampling\":{\"temperature\":1.0,\"top_p\":0.95,\"top_k\":20,\"min_p\":0.0,"
             "\"presence_penalty\":0.0,\"repetition_penalty\":1.0},"
             "\"sampling_no_thinking\":{\"temperature\":0.7,\"top_p\":0.8,\"top_k\":20,"
-            "\"min_p\":0.0,\"presence_penalty\":1.5,\"repetition_penalty\":1.0}}");
+            "\"min_p\":0.0,\"presence_penalty\":1.5,\"repetition_penalty\":1.0},\"preserve_reasoning\":false}");
         std::fclose(f);
     }
 
@@ -8545,6 +8599,7 @@ TEST_CASE(ServerUnitFixture, test_model_card_parses_sampling_no_thinking) {
 
     TEST_ASSERT(card.sampling.has_temperature);
     TEST_ASSERT(std::fabs(card.sampling.temperature - 1.0f) < 1.0e-6f);
+    TEST_ASSERT(!card.preserve_reasoning);
 
     TEST_ASSERT(card.sampling_no_thinking.has_temperature);
     TEST_ASSERT(std::fabs(card.sampling_no_thinking.temperature - 0.7f) < 1.0e-6f);
@@ -9108,6 +9163,27 @@ TEST_CASE(ServerUnitFixture, test_qwen4exp_preserve_thinking_kwarg) {
 }
 
 // Qwen3.8-Flash-Next's template knows low, medium and xhigh (its default); Lucebox's high, x-high and max map to xhigh.
+TEST_CASE(ServerUnitFixture, test_preserve_reasoning_model_default_and_kwarg) {
+    ServerConfig config = deepseek_reasoning_test_config();
+    config.arch = "nemochonk";
+    ParsedRequest req;
+    req.max_output = 1000;
+
+    apply_request_reasoning(json::object(), config, req);
+    TEST_ASSERT(req.preserve_thinking == -1);
+
+    config.default_preserve_reasoning = false;
+    apply_request_reasoning(json::object(), config, req);
+    TEST_ASSERT(req.preserve_thinking == 0);
+
+    apply_request_reasoning(
+        {{"chat_template_kwargs", {{"preserve_reasoning", true}}}}, config, req);
+    TEST_ASSERT(req.preserve_thinking == 1);
+    apply_request_reasoning(
+        {{"chat_template_kwargs", {{"preserve_reasoning", false}}}}, config, req);
+    TEST_ASSERT(req.preserve_thinking == 0);
+}
+
 TEST_CASE(ServerUnitFixture, test_qwen4exp_template_effort_mapping) {
     TEST_ASSERT(qwen4exp_template_effort("") == "");
     TEST_ASSERT(qwen4exp_template_effort("low") == "low");

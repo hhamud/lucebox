@@ -253,6 +253,9 @@ static bool load_sidecar(const std::string & path, ModelCard & out, std::string 
     if (j.contains("chat_codec") && j["chat_codec"].is_string()) {
         out.chat_codec = j["chat_codec"].get<std::string>();
     }
+    if (j.contains("preserve_reasoning") && j["preserve_reasoning"].is_boolean()) {
+        out.preserve_reasoning = j["preserve_reasoning"].get<bool>();
+    }
 
     if (j.contains("sampling") && j["sampling"].is_object()) {
         parse_sampling_defaults(j["sampling"], out.sampling);

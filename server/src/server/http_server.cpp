@@ -3700,7 +3700,7 @@ void apply_request_reasoning(
     req.thinking_unbounded_total = false;
     req.per_req_phase1_cap = -1;
     req.per_req_reply_budget = -1;
-    req.preserve_thinking = -1;
+    req.preserve_thinking = config.default_preserve_reasoning ? -1 : 0;
     // The model's API reads the effort words and the template's kwargs.
     const auto codec = model_chat_codec(config);
 
@@ -3812,6 +3812,10 @@ void apply_request_reasoning(
         if (kwargs.contains("preserve_thinking") &&
             kwargs["preserve_thinking"].is_boolean()) {
             req.preserve_thinking = kwargs["preserve_thinking"].get<bool>() ? 1 : 0;
+        } else if (kwargs.contains("preserve_reasoning") &&
+                   kwargs["preserve_reasoning"].is_boolean()) {
+            // Mistral's spelling for the same switch.
+            req.preserve_thinking = kwargs["preserve_reasoning"].get<bool>() ? 1 : 0;
         }
         // DeepSeek's encoder option (encode_messages' drop_thinking).
         if (codec && codec->drop_thinking_kwarg() && kwargs.contains("drop_thinking") &&
