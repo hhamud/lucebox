@@ -2,11 +2,18 @@
 // scheduler (dense weights on target, routed experts on expert device).
 #include "nemochonk_backend.h"
 #include "nemochonk_batch_engine.h"
+#include "nemochonk_hot.h"
 
 #include "common/peer_access.h"
 #include "common/platform_env.h"
 #include "common/sampled_verify.h"
 #include "common/sampler.h"
+#ifdef LUCE_HAVE_DRAFT_TOPK
+#include "common/geometric_draft_topk_cuda.h"
+#endif
+#ifdef LUCE_HAVE_GPU_SAMPLER
+#include "common/geometric_sampler_cuda.h"
+#endif
 #include "common/snapshot_backend.h"
 #include "pflash/pflash_window.h"
 
@@ -140,15 +147,38 @@ bool NemochonkBackend::init() {
         return false;
     }
 
+    n_slots_ = std::clamp(cfg_.max_concurrency, 1, LUCE_MAX_CONCURRENCY);
     const int max_ctx = cfg_.device.max_ctx > 0 ? cfg_.device.max_ctx : 8192;
-    const int active_slots = std::clamp(cfg_.max_concurrency, 1, NemochonkBatchEngine::kSlots);
+    const int mtp_depth_env = nemochonk_mtp_depth_env();
     size_t target_pflash_reserve = 0, expert_pflash_reserve = 0;
     compute_pflash_reserves(cfg_, max_ctx, target_pflash_reserve, expert_pflash_reserve);
     if (!load_nemochonk_model(cfg_.model_path, backend_, expert_backend_, max_ctx, w_,
-                              /*caches_already_allocated=*/false, active_slots,
-                              target_pflash_reserve, expert_pflash_reserve)) {
+                              /*caches_already_allocated=*/false,
+                              n_slots_,
+                              target_pflash_reserve, expert_pflash_reserve, &placement_plan_)) {
         std::fprintf(stderr, "[nemochonk] model load failed: %s\n", luce_last_error());
         return false;
+    }
+    mtp_depth_ = 0;
+    mtp_spec_ok_ = false;
+    if (w_.mtp.present && nemochonk_gdn_verify_rollback_supported(backend_, w_.ssm_d_state)) {
+        bool has_mxfp4_moe = false;
+        for (const NemoChonkLayer & L : w_.layers) {
+            if (L.ffn_kind == NemoChonkFfnKind::Moe && L.ffn_up_exps &&
+                L.ffn_up_exps->type == GGML_TYPE_MXFP4) {
+                has_mxfp4_moe = true;
+                break;
+            }
+        }
+        int d = (has_mxfp4_moe && w_.mtp.draft_output != nullptr) ? 3 : 2;
+        if (mtp_depth_env >= 0) d = mtp_depth_env;
+        mtp_depth_ = d;
+        mtp_spec_ok_ = (d > 0);
+    }
+    n_mtp_slots_ = mtp_spec_ok_ ? std::clamp(w_.n_mtp_slots, 0, n_slots_) : 0;
+    if (n_mtp_slots_ == 0) {
+        mtp_spec_ok_ = false;
+        mtp_depth_ = 0;
     }
     // Snapshot immutable image marker IDs once so request threads running
     // prepare_images() never race with unpark() reloading w_.
@@ -167,10 +197,29 @@ bool NemochonkBackend::init() {
         }
     }
 
-    if (!create_nemochonk_cache(backend_, w_, max_ctx, cache_)) {
+    if (n_slots_ > 1) {
+        if (!create_nemochonk_slot_states(backend_, w_, n_slots_, slot_states_)) {
+            std::fprintf(stderr, "[nemochonk] slot states allocation failed (n_slots=%d)\n",
+                         n_slots_);
+            return false;
+        }
+    }
+    const bool slot0_mtp = n_mtp_slots_ > 0;
+    if (!create_nemochonk_cache(backend_, w_, max_ctx, cache_,
+                                /*with_mtp=*/slot0_mtp,
+                                n_slots_ > 1 ? &slot_states_ : nullptr,
+                                n_slots_ > 1 ? 0 : -1)) {
         std::fprintf(stderr, "[nemochonk] cache allocation failed (max_ctx=%d)\n", max_ctx);
         return false;
     }
+    if (mtp_spec_ok_ && (!cache_.mtp_k || !cache_.verify_rollback_ok)) {
+        mtp_spec_ok_ = false;
+        mtp_depth_ = 0;
+        n_mtp_slots_ = 0;
+    }
+    max_ctx_ = cache_.max_ctx;
+    snapshot_bytes_ = nemochonk_snapshot_bytes_estimate(cache_, 1);
+    has_expert_tier_ = (expert_backend_ != nullptr && w_.expert_buf != nullptr && w_.kept_target_plan.valid);
     chunk_ = cfg_.chunk > 0
         ? cfg_.chunk
         : nemochonk_prefill_chunk_for_pos(
@@ -182,41 +231,22 @@ bool NemochonkBackend::init() {
         }
     }
     chunk_ = std::max(1, std::min(chunk_, cache_.max_ctx));
-    mtp_depth_ = 0;
-    mtp_spec_ok_ = false;
-    if (w_.mtp.present && cache_.mtp_k && cache_.verify_rollback_ok) {
-        bool has_mxfp4_moe = false;
-        for (const NemoChonkLayer & L : w_.layers) {
-            if (L.ffn_kind == NemoChonkFfnKind::Moe && L.ffn_up_exps &&
-                L.ffn_up_exps->type == GGML_TYPE_MXFP4) {
-                has_mxfp4_moe = true;
-                break;
-            }
-        }
-        int d = (has_mxfp4_moe && w_.mtp.draft_output != nullptr) ? 3 : 2;
-        if (const char * v = std::getenv("NEMOCHONK_MTP_DEPTH")) {
-            d = std::atoi(v);
-        }
-        d = std::max(0, std::min(d, NEMOCHONK_MTP_MAX_DEPTH));
-        mtp_depth_ = d;
-        if (d > 0) mtp_spec_ok_ = true;
-    }
 
     if (!create_scheduler()) {
         std::fprintf(stderr, "[nemochonk] scheduler creation failed\n");
         return false;
     }
     warmup_mtp_graphs();
-    // Concurrent serving engine (each slot owns a cache and MTP state).
+    // Concurrent serving engine (each slot owns a KV cache and optional MTP state).
     {
-        auto engine = std::make_unique<NemochonkBatchEngine>(*this, active_slots);
-        if (!engine->init()) {
+        auto engine = std::make_unique<NemochonkBatchEngine>(*this);
+        if (!engine->init(n_slots_, n_mtp_slots_)) {
             std::fprintf(stderr, "[nemochonk] concurrent batch engine init failed\n");
             return false;
         }
         batch_engine_ = std::move(engine);
-        std::printf("[nemochonk] concurrent serving: %d slot%s, max_ctx=%d\n",
-                    active_slots, active_slots == 1 ? "" : "s", cache_.max_ctx);
+        std::printf("[nemochonk] concurrent serving: %d slot%s (mtp_slots=%d), max_ctx=%d\n",
+                    n_slots_, n_slots_ == 1 ? "" : "s", n_mtp_slots_, cache_.max_ctx);
         std::fflush(stdout);
     }
     std::printf("[nemochonk] loaded %s (%d layers, hidden=%d, vocab=%d, max_ctx=%d, chunk=%d, "
@@ -233,8 +263,10 @@ BatchEngine * NemochonkBackend::batch_engine() {
 }
 
 void NemochonkBackend::print_ready_banner() const {
-    std::printf("[nemochonk-daemon] ready (layers=%d hidden=%d vocab=%d max_ctx=%d chunk=%d)\n",
-                w_.n_layer, w_.n_embd, w_.n_vocab, cache_.max_ctx, chunk_);
+    std::printf("[nemochonk-daemon] ready (layers=%d hidden=%d vocab=%d max_ctx=%d chunk=%d "
+                "slots=%d mtp_slots=%d)\n",
+                w_.n_layer, w_.n_embd, w_.n_vocab, cache_.max_ctx, chunk_,
+                n_slots_, n_mtp_slots_);
     std::fflush(stdout);
 }
 
@@ -277,6 +309,14 @@ void NemochonkBackend::warmup_mtp_graphs() {
     }
     if (backend_) ggml_backend_synchronize(backend_);
     ggml_backend_buffer_clear(cache_.buf, 0);
+    if (cache_.slot_states != nullptr) {
+        for (int il = 0; il < w_.n_layer; ++il) {
+            if (il < (int) cache_.state.size() && cache_.state[il]) {
+                ggml_backend_tensor_memset(cache_.state[il], 0, 0, ggml_nbytes(cache_.state[il]));
+            }
+        }
+        if (backend_) ggml_backend_synchronize(backend_);
+    }
     if (cache_.spec_slot0) {
         const int32_t slab = 0;
         ggml_backend_tensor_set(cache_.spec_slot0, &slab, 0, sizeof slab);
@@ -289,6 +329,10 @@ void NemochonkBackend::warmup_mtp_graphs() {
 
 bool NemochonkBackend::park(ParkTarget target) {
     if (target == ParkTarget::TargetModel || target == ParkTarget::All) {
+        if (held_ != Held::all) {
+            std::fprintf(stderr, "[nemochonk] park refused: model is released\n");
+            return false;
+        }
         if (!parked_) {
             // Wait for any in-flight GPU work before flushing deferred
             // checkpoints, destroying stable graphs, and freeing weight buffers.
@@ -330,8 +374,7 @@ bool NemochonkBackend::unpark(ParkTarget target) {
                 std::fprintf(stderr, "[nemochonk] unpark vision reload failed\n");
                 return false;
             }
-            const int max_ctx = cfg_.device.max_ctx > 0 ? cfg_.device.max_ctx : 8192;
-            const int active_slots = std::clamp(cfg_.max_concurrency, 1, NemochonkBatchEngine::kSlots);
+            const int max_ctx = max_ctx_ > 0 ? max_ctx_ : (cfg_.device.max_ctx > 0 ? cfg_.device.max_ctx : 8192);
             const bool drafter_resident =
                 pflash_drafter_loaded_ && cfg_.pflash_gpu >= 0 &&
                 pflash_drafter_ctx_.gpu == cfg_.pflash_gpu;
@@ -339,8 +382,9 @@ bool NemochonkBackend::unpark(ParkTarget target) {
             compute_pflash_reserves(cfg_, max_ctx, target_pflash_reserve, expert_pflash_reserve,
                                     drafter_resident);
             if (!load_nemochonk_model(cfg_.model_path, backend_, expert_backend_, max_ctx, w_,
-                                      /*caches_already_allocated=*/true, active_slots,
-                                      target_pflash_reserve, expert_pflash_reserve)) {
+                                      /*caches_already_allocated=*/true,
+                                      n_slots_,
+                                      target_pflash_reserve, expert_pflash_reserve, &placement_plan_)) {
                 std::fprintf(stderr, "[nemochonk] unpark reload failed: %s\n", luce_last_error());
                 return false;
             }
@@ -353,6 +397,300 @@ bool NemochonkBackend::unpark(ParkTarget target) {
         return true;
     }
     return false;
+}
+
+int NemochonkBackend::vision_gpu() const {
+    if (cfg_.mmproj_path.empty()) return -1;
+    return cfg_.mmproj_gpu >= 0 ? cfg_.mmproj_gpu : cfg_.device.gpu;
+}
+
+bool NemochonkBackend::vision_on_separate_gpu() const {
+    const int vg = vision_gpu();
+    return vg >= 0 && vg != target_gpu() && vg != expert_gpu();
+}
+
+ModelBackend::Residency NemochonkBackend::residency() const {
+    Residency r;
+    const int tg = target_gpu();
+    const int eg = expert_gpu();
+    const int vg = vision_gpu();
+    const bool sep_vision = vision_on_separate_gpu();
+
+    r.gpus.push_back(tg);
+    if (eg >= 0) r.gpus.push_back(eg);
+    if (sep_vision) r.gpus.push_back(vg);
+
+    if (!backend_) {
+        r.reason = "nemochonk: not loaded";
+    } else {
+        r.supported = true;
+        if (eg >= 0 && has_expert_tier_) {
+            r.keepable.push_back(eg);
+        }
+        if (sep_vision) {
+            r.keepable.push_back(vg);
+        }
+    }
+
+    if (held_ != Held::all) r.released.push_back(tg);
+    if (held_ == Held::none && eg >= 0) r.released.push_back(eg);
+    if (sep_vision && !vision_) r.released.push_back(vg);
+
+    const auto buf_size = [](ggml_backend_buffer_t b) -> size_t {
+        return b ? ggml_backend_buffer_get_size(b) : 0;
+    };
+    size_t target_bytes = 0;
+    size_t expert_bytes = 0;
+    size_t vision_bytes = 0;
+    if (held_ == Held::all) {
+        target_bytes += buf_size(w_.buf);
+        if (w_.hot) target_bytes += w_.hot->device_bytes();
+        target_bytes += buf_size(slot_states_.buf);
+        target_bytes += buf_size(cache_.buf) + buf_size(cache_.draft_short_buf);
+        nemochonk_add_cache_graph_bytes(cache_, backend_, expert_backend_,
+                                        target_bytes, expert_bytes);
+        nemochonk_add_sched_buffer_bytes(sched_, backend_, expert_backend_,
+                                         target_bytes, expert_bytes);
+        nemochonk_add_sched_buffer_bytes(draft_sched_, backend_, expert_backend_,
+                                         target_bytes, expert_bytes);
+        nemochonk_add_sched_buffer_bytes(kv_sched_, backend_, expert_backend_,
+                                         target_bytes, expert_bytes);
+        if (batch_engine_) {
+            target_bytes += batch_engine_->extra_caches_bytes();
+            batch_engine_->graph_workspace_bytes(target_bytes, expert_bytes);
+        }
+    }
+    expert_bytes += buf_size(w_.expert_buf) + buf_size(w_.kept_expert_buf);
+    if (vision_) {
+        const size_t vb = vision_->weight_bytes();
+        if (sep_vision) {
+            vision_bytes += vb;
+        } else if (eg >= 0 && vision_backend_ == expert_backend_) {
+            expert_bytes += vb;
+        } else {
+            target_bytes += vb;
+        }
+    }
+
+    r.bytes.push_back(eg >= 0 ? target_bytes : (target_bytes + expert_bytes));
+    if (eg >= 0) r.bytes.push_back(expert_bytes);
+    if (sep_vision) r.bytes.push_back(vision_bytes);
+    return r;
+}
+
+static void release_nemochonk_gpu_thread_scratch(int gpu) {
+    if (gpu < 0) return;
+    luce_copy_stream_release_device(gpu);
+#ifdef LUCE_HAVE_DRAFT_TOPK
+    geometric_draft_topk_release_device(gpu);
+#endif
+#ifdef LUCE_HAVE_GPU_SAMPLER
+    geometric_sampler_release_device(gpu);
+#endif
+}
+
+static void release_nemochonk_backend(ggml_backend_t backend, int gpu) {
+    if (!backend) return;
+    if (ggml_backend_is_cuda(backend)) {
+        release_nemochonk_gpu_thread_scratch(gpu);
+        ggml_backend_cuda_release_device(backend);
+    } else {
+        ggml_backend_synchronize(backend);
+    }
+}
+
+void NemochonkBackend::release_device_state(bool keep_experts, bool release_vision) {
+    if (backend_) ggml_backend_synchronize(backend_);
+    if (!keep_experts && expert_backend_) ggml_backend_synchronize(expert_backend_);
+    if (release_vision && vision_backend_owned_ && vision_backend_) {
+        ggml_backend_synchronize(vision_backend_);
+    }
+
+    last_logits_.clear();
+    pending_h_.clear();
+    last_tok_ = -1;
+
+    if (batch_engine_) {
+        std::string ignored;
+        batch_engine_->release_device_state(ignored);
+    }
+    free_nemochonk_cache(cache_, expert_backend_);
+    free_nemochonk_slot_states(slot_states_);
+    if (sched_) {
+        ggml_backend_sched_free(sched_);
+        sched_ = nullptr;
+    }
+    if (draft_sched_) {
+        ggml_backend_sched_free(draft_sched_);
+        draft_sched_ = nullptr;
+    }
+    if (kv_sched_) {
+        ggml_backend_sched_free(kv_sched_);
+        kv_sched_ = nullptr;
+    }
+    if (release_vision && vision_) {
+        vision_.reset();
+    }
+    free_nemochonk_weights(w_, keep_experts);
+    release_nemochonk_backend(backend_, target_gpu());
+    if (expert_backend_) {
+        if (keep_experts) {
+            if (ggml_backend_is_cuda(expert_backend_)) ggml_backend_cuda_trim_pool(expert_backend_);
+        } else {
+            release_nemochonk_backend(expert_backend_, expert_gpu());
+        }
+    }
+    if (release_vision && vision_backend_owned_ && vision_backend_) {
+        release_nemochonk_backend(vision_backend_, vision_gpu());
+    }
+}
+
+bool NemochonkBackend::release_gpus(const std::vector<int> & gpus, std::string & error) {
+    NemochonkReleaseInput in;
+    in.target_gpu = target_gpu();
+    in.expert_gpu = expert_gpu();
+    in.vision_gpu = vision_gpu();
+    in.vision_on_separate_gpu = vision_on_separate_gpu();
+    in.held = held_;
+    in.vision_resident = (vision_ != nullptr);
+    in.has_experts = (expert_backend_ != nullptr &&
+                      (w_.kept_expert_buf != nullptr ||
+                       (w_.expert_buf != nullptr && w_.kept_target_plan.valid)));
+    in.parked = parked_;
+    in.active_slots = (batch_engine_ != nullptr && batch_engine_->has_active_slots());
+    in.backend_loaded = (backend_ != nullptr);
+
+    const NemochonkReleasePlan plan = nemochonk_plan_release(in, gpus);
+    if (!plan.allowed) {
+        error = plan.error;
+        return false;
+    }
+    if (plan.noop) {
+        return true;
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const Residency before = residency();
+    if (plan.release_target) {
+        if (batch_engine_ && !batch_engine_->flush_all_deferred_slots()) {
+            error = "nemochonk: failed to flush deferred prefix checkpoints before release";
+            return false;
+        }
+        release_device_state(plan.keep_experts, plan.release_vision);
+    } else if (plan.release_experts) {
+        if (expert_backend_) ggml_backend_synchronize(expert_backend_);
+        if (plan.release_vision && vision_backend_ == expert_backend_) {
+            vision_.reset();
+        }
+        if (plan.release_vision && vision_backend_owned_ && vision_backend_) {
+            ggml_backend_synchronize(vision_backend_);
+            vision_.reset();
+        }
+        free_nemochonk_weights(w_, /*keep_experts=*/false);
+        release_nemochonk_backend(expert_backend_, expert_gpu());
+        if (plan.release_vision && vision_backend_owned_ && vision_backend_) {
+            release_nemochonk_backend(vision_backend_, vision_gpu());
+        }
+    } else if (plan.release_vision) {
+        if (vision_backend_owned_ && vision_backend_) {
+            ggml_backend_synchronize(vision_backend_);
+        }
+        vision_.reset();
+        if (vision_backend_owned_ && vision_backend_) {
+            release_nemochonk_backend(vision_backend_, vision_gpu());
+        }
+    }
+
+    held_ = plan.next_held;
+    if (held_ == Held::experts && !w_.kept_expert_buf) {
+        held_ = Held::none;
+    }
+    const Residency after = residency();
+    std::vector<int> newly_released;
+    for (int g : after.released) {
+        if (std::find(before.released.begin(), before.released.end(), g) == before.released.end()) {
+            newly_released.push_back(g);
+        }
+    }
+    std::string what;
+    if (newly_released.size() >= after.gpus.size() && !after.gpus.empty()) {
+        what = "every device";
+    } else if (plan.release_target && held_ == Held::experts && !plan.release_vision) {
+        what = "the target device (the expert stacks stay)";
+    } else {
+        for (size_t i = 0; i < newly_released.size(); ++i) {
+            if (i > 0) what += ", ";
+            what += "GPU " + std::to_string(newly_released[i]);
+        }
+        if (what.empty()) what = "no devices";
+    }
+    std::fprintf(stderr, "[nemochonk] released %s in %.2f s\n",
+                 what.c_str(), seconds_since(t0));
+    return true;
+}
+
+bool NemochonkBackend::reinstate(std::string & error) {
+    if (!backend_) {
+        error = "nemochonk: not loaded";
+        return false;
+    }
+    const bool need_vision = !cfg_.mmproj_path.empty() && !vision_;
+    if (held_ == Held::all && !need_vision) return true;
+    if (held_ == Held::all && need_vision) {
+        if (!load_vision()) {
+            error = "nemochonk: vision projector reload failed";
+            return false;
+        }
+        return true;
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    auto fail = [&](const std::string & why) {
+        error = "nemochonk: " + why;
+        std::fprintf(stderr, "[nemochonk] reinstate failed: %s; nothing stays on the GPUs\n", why.c_str());
+        release_device_state(/*keep_experts=*/false, /*release_vision=*/true);
+        held_ = Held::none;
+        return false;
+    };
+
+    if (need_vision && !load_vision()) {
+        return fail("vision projector reload failed");
+    }
+
+    const int max_ctx = max_ctx_ > 0 ? max_ctx_ : (cfg_.device.max_ctx > 0 ? cfg_.device.max_ctx : 8192);
+    const bool drafter_resident =
+        pflash_drafter_loaded_ && cfg_.pflash_gpu >= 0 &&
+        pflash_drafter_ctx_.gpu == cfg_.pflash_gpu;
+    size_t target_pflash_reserve = 0, expert_pflash_reserve = 0;
+    compute_pflash_reserves(cfg_, max_ctx, target_pflash_reserve, expert_pflash_reserve,
+                            drafter_resident);
+    if (!load_nemochonk_model(cfg_.model_path, backend_, expert_backend_, max_ctx, w_,
+                              /*caches_already_allocated=*/false,
+                              n_slots_,
+                              target_pflash_reserve, expert_pflash_reserve, &placement_plan_)) {
+        return fail(std::string("model load failed: ") + luce_last_error());
+    }
+    if (n_slots_ > 1 && !create_nemochonk_slot_states(backend_, w_, n_slots_, slot_states_)) {
+        return fail("slot states creation failed");
+    }
+    const bool slot0_mtp = n_mtp_slots_ > 0;
+    if (!create_nemochonk_cache(backend_, w_, max_ctx, cache_,
+                                /*with_mtp=*/slot0_mtp,
+                                n_slots_ > 1 ? &slot_states_ : nullptr,
+                                n_slots_ > 1 ? 0 : -1)) {
+        return fail("cache creation failed");
+    }
+    if (batch_engine_ && !batch_engine_->reinstate_device_state()) {
+        return fail("concurrent batch engine cache creation failed");
+    }
+    if (!create_scheduler()) {
+        return fail("scheduler creation failed");
+    }
+    warmup_mtp_graphs();
+    has_expert_tier_ = (expert_backend_ != nullptr && w_.expert_buf != nullptr && w_.kept_target_plan.valid);
+    held_ = Held::all;
+    std::fprintf(stderr, "[nemochonk] reinstated in %.2f s\n", seconds_since(t0));
+    return true;
 }
 
 void NemochonkBackend::reset_recurrent_state() {
@@ -411,12 +749,28 @@ bool NemochonkBackend::mtp_rollback(int total_rows, int retained_rows) {
                                             (int64_t) total_rows * r, retained_rows * r)) {
         return false;
     }
-    for (int il = 0; il < w_.n_layer; ++il) {
-        if (il < (int) cache_.spec_conv_rows.size() &&
-            retained_rows - 1 < (int) cache_.spec_conv_rows[il].size() &&
-            cache_.spec_conv_rows[il][retained_rows - 1] && cache_.conv[il]) {
-            ggml_backend_tensor_copy_async(backend_, backend_,
-                cache_.spec_conv_rows[il][retained_rows - 1], cache_.conv[il]);
+    if (ggml_backend_is_cuda(backend_)) {
+        std::vector<ggml_cuda_copy_desc> copies;
+        copies.reserve((size_t) w_.n_layer);
+        for (int il = 0; il < w_.n_layer; ++il) {
+            if (il < (int) cache_.spec_conv_rows.size() &&
+                retained_rows - 1 < (int) cache_.spec_conv_rows[il].size() &&
+                cache_.spec_conv_rows[il][retained_rows - 1] && cache_.conv[il]) {
+                ggml_tensor * src = cache_.spec_conv_rows[il][retained_rows - 1];
+                copies.push_back({src->data, cache_.conv[il]->data, ggml_nbytes(src)});
+            }
+        }
+        if (!copies.empty()) {
+            ggml_backend_cuda_copy_batch_async(backend_, copies.data(), (int) copies.size());
+        }
+    } else {
+        for (int il = 0; il < w_.n_layer; ++il) {
+            if (il < (int) cache_.spec_conv_rows.size() &&
+                retained_rows - 1 < (int) cache_.spec_conv_rows[il].size() &&
+                cache_.spec_conv_rows[il][retained_rows - 1] && cache_.conv[il]) {
+                ggml_backend_tensor_copy_async(backend_, backend_,
+                    cache_.spec_conv_rows[il][retained_rows - 1], cache_.conv[il]);
+            }
         }
     }
     return true;
@@ -598,6 +952,9 @@ bool NemochonkBackend::decode_loop(const GenerateRequest & req, const DaemonIO &
                               mtp_depth_ > 0;
     const bool use_stochastic_spec =
         spec_allowed && !mtp_debug && stochastic_spec_eligible(sampler_);
+    const bool use_gpu_greedy =
+        spec_allowed && !mtp_debug && gpu_argmax_enabled() &&
+        sample_logits_is_argmax(sampler_);
     constexpr int kSpecTopK = 64;
     const bool no_penalties = (sampler_.rep_pen <= 1.0f && sampler_.freq_pen == 0.0f && sampler_.pres_pen == 0.0f);
     const bool gpu_cand_ok = gpu_argmax_enabled();
@@ -611,6 +968,10 @@ bool NemochonkBackend::decode_loop(const GenerateRequest & req, const DaemonIO &
         vocab > kSpecTopK &&
         (!w_.output_expert || (w_.vocab_target > kSpecTopK && w_.vocab_expert > kSpecTopK));
     std::uniform_real_distribution<double> unif(0.0, 1.0);
+    if (spec_allowed) {
+        nemochonk_draft_shortlist_reset(cache_, w_, req.prompt.data(), (int) req.prompt.size());
+        nemochonk_draft_shortlist_observe(cache_, w_, &next_tok, 1);
+    }
     if (cont && spec_allowed) {
         while (cont) {
             const int remaining = req.n_gen - (int) result.tokens.size();
@@ -621,71 +982,81 @@ bool NemochonkBackend::decode_loop(const GenerateRequest & req, const DaemonIO &
                 break;
             }
 
-            // Draft k tokens by chaining the MTP layer.
+            // Draft k tokens by chaining the MTP layer (single GPU chain graph for greedy).
             const auto td0 = std::chrono::steady_clock::now();
             std::vector<int32_t> dr((size_t) k);
             std::vector<std::vector<std::pair<float, int>>> draft_dists;
             std::vector<int32_t> draft_top_ids;
             std::vector<float> draft_top_vals;
             std::vector<int32_t> draft_hist;
-            if (use_stochastic_spec) {
-                draft_dists.resize((size_t) k);
-                if (!no_penalties) {
-                    const size_t keep = (size_t) std::max(0, sampler_.rep_window);
-                    const size_t from = result.tokens.size() > keep ? result.tokens.size() - keep : 0;
-                    draft_hist.assign(result.tokens.begin() + (std::ptrdiff_t) from, result.tokens.end());
-                }
-            }
-            std::vector<float> cur_hidden = pending_h_;
-            std::vector<float> cur_embed((size_t) w_.n_embd), d_hidden, d_logits;
-            int32_t feed = next_tok;
             bool draft_ok = true;
-            for (int i = 0; i < k; ++i) {
-                int32_t best_tok = 0;
-                if (!w_.embedder.embed(&feed, 1, cur_embed.data()) ||
-                    !nemochonk_mtp_draft(backend_, expert_backend_, draft_sched_, w_, cache_,
-                                         pos + i, cur_embed.data(), cur_hidden.data(),
-                                         best_tok, d_hidden,
-                                         (mtp_debug || (use_stochastic_spec && !draft_use_topk)) ? &d_logits : nullptr,
-                                         draft_use_topk ? kSpecTopK : 0,
-                                         draft_use_topk ? &draft_top_ids : nullptr,
-                                         draft_use_topk ? &draft_top_vals : nullptr)) {
+            if (use_gpu_greedy && w_.tok_embd_gpu && w_.mtp.layer.expert_on_target) {
+                std::vector<float> cur_embed((size_t) w_.n_embd);
+                if (!w_.embedder.embed(&next_tok, 1, cur_embed.data()) ||
+                    !nemochonk_mtp_draft_chain(backend_, expert_backend_, w_, cache_,
+                                               pos, k, cur_embed.data(), pending_h_.data(),
+                                               dr.data())) {
                     draft_ok = false;
-                    break;
                 }
-                if (mtp_debug && debug_rounds < 2 && i == 0) {
-                    size_t bad = 0;
-                    float lo = d_logits[0], hi = d_logits[0];
-                    for (int v = 0; v < vocab; ++v) {
-                        const float f = d_logits[(size_t) v];
-                        if (!std::isfinite(f)) ++bad;
-                        if (f < lo) lo = f;
-                        if (f > hi) hi = f;
-                    }
-                    std::fprintf(stderr, "[mtp-debug] draft i=0 argmax=%d best=%.3f lo=%.3f hi=%.3f bad=%zu h0=%.4f h1=%.4f\n",
-                                 best_tok, d_logits[(size_t) best_tok], lo, hi, bad, d_hidden[0], d_hidden[1]);
-                }
+            } else {
                 if (use_stochastic_spec) {
-                    auto & q_dist = draft_dists[(size_t) i];
-                    bool ok_q = false;
-                    if (draft_use_topk && !draft_top_ids.empty()) {
-                        ok_q = topk_sampler_distribution(draft_top_vals.data(), draft_top_ids.data(),
-                                                         (int) draft_top_ids.size(), kSpecTopK, false,
-                                                         vocab, sampler_, /*require_exact=*/false, q_dist);
-                    } else if ((int) d_logits.size() == vocab) {
-                        sampler_distribution(d_logits.data(), vocab, sampler_, draft_hist, q_dist);
-                        ok_q = !q_dist.empty();
+                    draft_dists.resize((size_t) k);
+                    if (!no_penalties) {
+                        const size_t keep = (size_t) std::max(0, sampler_.rep_window);
+                        const size_t from = result.tokens.size() > keep ? result.tokens.size() - keep : 0;
+                        draft_hist.assign(result.tokens.begin() + (std::ptrdiff_t) from, result.tokens.end());
                     }
-                    const int32_t chosen = ok_q ? sampler_draw(q_dist, unif(sampler_rng_)) : best_tok;
-                    if (!ok_q) { q_dist.clear(); q_dist.push_back({1.0f, chosen}); }
-                    dr[(size_t) i] = chosen;
-                    feed = chosen;
-                    if (!no_penalties) draft_hist.push_back(chosen);
-                } else {
-                    dr[(size_t) i] = best_tok;
-                    feed = best_tok;
                 }
-                cur_hidden.swap(d_hidden);
+                std::vector<float> cur_hidden = pending_h_;
+                std::vector<float> cur_embed((size_t) w_.n_embd), d_hidden, d_logits;
+                int32_t feed = next_tok;
+                for (int i = 0; i < k; ++i) {
+                    int32_t best_tok = 0;
+                    if (!w_.embedder.embed(&feed, 1, cur_embed.data()) ||
+                        !nemochonk_mtp_draft(backend_, expert_backend_, draft_sched_, w_, cache_,
+                                             pos + i, cur_embed.data(), cur_hidden.data(),
+                                             best_tok, d_hidden,
+                                             (mtp_debug || (use_stochastic_spec && !draft_use_topk)) ? &d_logits : nullptr,
+                                             draft_use_topk ? kSpecTopK : 0,
+                                             draft_use_topk ? &draft_top_ids : nullptr,
+                                             draft_use_topk ? &draft_top_vals : nullptr)) {
+                        draft_ok = false;
+                        break;
+                    }
+                    if (mtp_debug && debug_rounds < 2 && i == 0) {
+                        size_t bad = 0;
+                        float lo = d_logits[0], hi = d_logits[0];
+                        for (int v = 0; v < vocab; ++v) {
+                            const float f = d_logits[(size_t) v];
+                            if (!std::isfinite(f)) ++bad;
+                            if (f < lo) lo = f;
+                            if (f > hi) hi = f;
+                        }
+                        std::fprintf(stderr, "[mtp-debug] draft i=0 argmax=%d best=%.3f lo=%.3f hi=%.3f bad=%zu h0=%.4f h1=%.4f\n",
+                                     best_tok, d_logits[(size_t) best_tok], lo, hi, bad, d_hidden[0], d_hidden[1]);
+                    }
+                    if (use_stochastic_spec) {
+                        auto & q_dist = draft_dists[(size_t) i];
+                        bool ok_q = false;
+                        if (draft_use_topk && !draft_top_ids.empty()) {
+                            ok_q = topk_sampler_distribution(draft_top_vals.data(), draft_top_ids.data(),
+                                                             (int) draft_top_ids.size(), kSpecTopK, false,
+                                                             vocab, sampler_, /*require_exact=*/false, q_dist);
+                        } else if ((int) d_logits.size() == vocab) {
+                            sampler_distribution(d_logits.data(), vocab, sampler_, draft_hist, q_dist);
+                            ok_q = !q_dist.empty();
+                        }
+                        const int32_t chosen = ok_q ? sampler_draw(q_dist, unif(sampler_rng_)) : best_tok;
+                        if (!ok_q) { q_dist.clear(); q_dist.push_back({1.0f, chosen}); }
+                        dr[(size_t) i] = chosen;
+                        feed = chosen;
+                        if (!no_penalties) draft_hist.push_back(chosen);
+                    } else {
+                        dr[(size_t) i] = best_tok;
+                        feed = best_tok;
+                    }
+                    cur_hidden.swap(d_hidden);
+                }
             }
             draft_s += seconds_since(td0);
             if (!draft_ok) {
@@ -703,6 +1074,7 @@ bool NemochonkBackend::decode_loop(const GenerateRequest & req, const DaemonIO &
                 return fail_decode(GenerateErrorCode::DecodeFailed, "embedding failed");
             }
             std::vector<float> v_logits, v_hidden;
+            std::vector<int32_t> greedy_toks((size_t) T, -1);
             std::vector<int32_t> target_top_ids;
             std::vector<float> target_top_vals;
             ggml_tensor * logits_t = nullptr;
@@ -711,8 +1083,10 @@ bool NemochonkBackend::decode_loop(const GenerateRequest & req, const DaemonIO &
             if (!nemochonk_graph_forward_ex(backend_, expert_backend_, sched_, w_, cache_,
                                             pos, T, v_embed.data(), true, true, true,
                                             v_logits, v_hidden,
-                                            !mtp_debug && !target_use_topk,
-                                            &logits_t, nullptr, &logits_e_t,
+                                            !mtp_debug && !use_gpu_greedy && !target_use_topk,
+                                            &logits_t,
+                                            use_gpu_greedy ? greedy_toks.data() : nullptr,
+                                            &logits_e_t,
                                             target_use_topk ? kSpecTopK : 0,
                                             target_use_topk ? &target_top_ids : nullptr,
                                             target_use_topk ? &target_top_vals : nullptr)) {
@@ -826,9 +1200,10 @@ bool NemochonkBackend::decode_loop(const GenerateRequest & req, const DaemonIO &
                 }
             } else {
                 for (int i = 0; i < k; ++i) {
-                    const float * row = fetch_row(i);
                     const auto ts0 = std::chrono::steady_clock::now();
-                    int32_t s = sample_logits(row, vocab, sampler_, result.tokens, sampler_rng_);
+                    int32_t s = use_gpu_greedy
+                        ? greedy_toks[(size_t) i]
+                        : sample_logits(fetch_row(i), vocab, sampler_, result.tokens, sampler_rng_);
                     s = budget.apply(s).token;
                     if (prof) sample_ms += seconds_since(ts0) * 1e3;
                     if (mtp_debug && debug_rounds <= 6) {
@@ -853,9 +1228,10 @@ bool NemochonkBackend::decode_loop(const GenerateRequest & req, const DaemonIO &
                     break;
                 }
                 if (!broke_early) {
-                    const float * row = fetch_row(k);
                     const auto ts0 = std::chrono::steady_clock::now();
-                    int32_t s = sample_logits(row, vocab, sampler_, result.tokens, sampler_rng_);
+                    int32_t s = use_gpu_greedy
+                        ? greedy_toks[(size_t) k]
+                        : sample_logits(fetch_row(k), vocab, sampler_, result.tokens, sampler_rng_);
                     s = budget.apply(s).token;
                     if (prof) sample_ms += seconds_since(ts0) * 1e3;
                     final_tok = s;
@@ -875,23 +1251,18 @@ bool NemochonkBackend::decode_loop(const GenerateRequest & req, const DaemonIO &
                 return fail_decode(GenerateErrorCode::DecodeFailed, "MTP verify rollback failed");
             }
             rollback_s += seconds_since(troll0);
-            // Catch the MTP draft cache up with the target hidden rows of the retained tokens.
+            // Incremental MTP KV catch-up: position `pos` (r=0) was already written
+            // by draft step 0 using the identical (next_tok, pending_h_), so only
+            // refresh positions [pos + 1, pos + retained) when retained > 1.
             const auto tcatch0 = std::chrono::steady_clock::now();
-            std::vector<int32_t> ct(vt.begin(), vt.begin() + retained);
-            std::vector<float> c_embed((size_t) w_.n_embd * retained);
-            if (!w_.embedder.embed(ct.data(), retained, c_embed.data())) {
-                return fail_decode(GenerateErrorCode::DecodeFailed, "embedding failed");
+            bool catch_ok = true;
+            if (retained > 1) {
+                catch_ok = nemochonk_mtp_kv_update(
+                    backend_, expert_backend_, kv_sched_, w_, cache_,
+                    pos + 1, retained - 1,
+                    v_embed.data() + (size_t) w_.n_embd,
+                    v_hidden.data());
             }
-            std::vector<float> c_hidden((size_t) w_.n_embd * retained);
-            std::memcpy(c_hidden.data(), pending_h_.data(), sizeof(float) * (size_t) w_.n_embd);
-            for (int r = 1; r < retained; ++r) {
-                std::memcpy(c_hidden.data() + (size_t) r * w_.n_embd,
-                            v_hidden.data() + (size_t) (r - 1) * w_.n_embd,
-                            sizeof(float) * (size_t) w_.n_embd);
-            }
-            const bool catch_ok = nemochonk_mtp_kv_update(
-                backend_, expert_backend_, kv_sched_, w_, cache_, pos, retained,
-                c_embed.data(), c_hidden.data());
             catchup_s += seconds_since(tcatch0);
 
             cache_.cur_pos = pos + retained;
@@ -901,6 +1272,16 @@ bool NemochonkBackend::decode_loop(const GenerateRequest & req, const DaemonIO &
             }
             if (last_row_ptr && last_row_idx == j) {
                 last_logits_.assign(last_row_ptr, last_row_ptr + vocab);
+            }
+            // Observe emitted tokens from this round for request-local shortlist admission.
+            {
+                const size_t n_round = (size_t) retained;
+                if (result.tokens.size() >= n_round) {
+                    nemochonk_draft_shortlist_observe(
+                        cache_, w_,
+                        result.tokens.data() + (result.tokens.size() - n_round),
+                        (int) n_round);
+                }
             }
             pending_h_.assign(v_hidden.begin() + (size_t) j * w_.n_embd,
                               v_hidden.begin() + (size_t) (j + 1) * w_.n_embd);
@@ -1004,6 +1385,11 @@ GenerateResult NemochonkBackend::generate_impl(const GenerateRequest & req,
     last_logits_.clear();
     last_tok_ = -1;
 
+    if (held_ != Held::all) {
+        result.fail(GenerateErrorCode::ModelParked, "nemochonk model is released");
+        out_io.emit(-1);
+        return result;
+    }
     if (req.prompt.empty()) {
         result.fail(GenerateErrorCode::PrefillFailed, "empty prompt");
         out_io.emit(-1);
@@ -1072,6 +1458,11 @@ GenerateResult NemochonkBackend::restore_and_generate_impl(int slot,
                                                            const DaemonIO & io) {
     GenerateResult result;
     DaemonIO out_io = io.with_token_callback(req.on_token);
+    if (held_ != Held::all) {
+        result.fail(GenerateErrorCode::ModelParked, "nemochonk model is released");
+        out_io.emit(-1);
+        return result;
+    }
     if (req.images) {
         // A snapshot is keyed by tokens, and image marker tokens do not
         // identify which image stood behind them.
@@ -1192,7 +1583,7 @@ GenerateResult NemochonkBackend::restore_and_generate_impl(int slot,
 }
 
 bool NemochonkBackend::snapshot_save(int slot) {
-    if (slot < 0 || slot >= PREFIX_SLOTS) return false;
+    if (held_ != Held::all || !cache_.buf || slot < 0 || slot >= PREFIX_SLOTS) return false;
     cache_.mtp_cur_pos = (mtp_spec_ok_ && cache_.mtp_cur_pos == cache_.cur_pos)
                              ? cache_.cur_pos
                              : 0;
@@ -1235,7 +1626,9 @@ int NemochonkBackend::snapshot_cur_pos(int slot) const {
 }
 
 size_t NemochonkBackend::snapshot_state_bytes_estimate(int tokens) const {
-    return nemochonk_snapshot_bytes_estimate(cache_, tokens, /*state_only=*/true);
+    if (tokens <= 0) return 0;
+    if (cache_.ctx) return nemochonk_snapshot_bytes_estimate(cache_, tokens, /*state_only=*/true);
+    return batch_engine_ ? batch_engine_->estimate_prefix_state_bytes(tokens) : 0;
 }
 
 bool NemochonkBackend::snapshot_drop_kv(int slot) {
@@ -1308,7 +1701,7 @@ void NemochonkBackend::snapshot_drop_displaced(int slot) {
 bool NemochonkBackend::snapshot_adopt(int slot, ggml_context * ctx,
                                       ggml_backend_buffer_t buf, int cur_pos,
                                       int32_t last_tok) {
-    if (slot < 0 || slot >= PREFIX_SLOTS) return false;
+    if (held_ != Held::all || !cache_.buf || slot < 0 || slot >= PREFIX_SLOTS) return false;
     NemochonkSnapshot adopted;
     if (!adopt_nemochonk_snapshot(cache_, ctx, buf, cur_pos, last_tok, adopted)) {
         return false;
@@ -1322,7 +1715,9 @@ bool NemochonkBackend::snapshot_adopt(int slot, ggml_context * ctx,
 }
 
 size_t NemochonkBackend::snapshot_bytes_estimate(int tokens) const {
-    return nemochonk_snapshot_bytes_estimate(cache_, tokens, /*state_only=*/false);
+    if (tokens <= 0) return 0;
+    return cache_.ctx ? nemochonk_snapshot_bytes_estimate(cache_, tokens, /*state_only=*/false)
+                      : snapshot_bytes_;
 }
 
 namespace {
@@ -1342,16 +1737,27 @@ void add_nemochonk_cache_memory(const NemochonkCache & cache, int n_layer,
                   (il < static_cast<int>(cache.indexer_k.size()) ? bytes(cache.indexer_k[static_cast<size_t>(il)]) : 0);
         }
         if (il < static_cast<int>(cache.state.size()) && cache.state[static_cast<size_t>(il)]) {
-            recurrent += bytes(cache.state[static_cast<size_t>(il)]) +
-                         (il < static_cast<int>(cache.conv.size()) ? bytes(cache.conv[static_cast<size_t>(il)]) : 0);
+            if (cache.slot_states == nullptr) {
+                recurrent += bytes(cache.state[static_cast<size_t>(il)]);
+            }
+            recurrent += (il < static_cast<int>(cache.conv.size()) ? bytes(cache.conv[static_cast<size_t>(il)]) : 0);
         }
     }
     kv += bytes(cache.mtp_k) + bytes(cache.mtp_v) + bytes(cache.mtp_indexer_k);
-    const uint64_t allocated = static_cast<uint64_t>(ggml_backend_buffer_get_size(cache.buf));
+    const uint64_t allocated = static_cast<uint64_t>(ggml_backend_buffer_get_size(cache.buf)) +
+        (cache.draft_short_buf ? static_cast<uint64_t>(ggml_backend_buffer_get_size(cache.draft_short_buf)) : 0);
     const uint64_t named = kv + recurrent;
     out.kv_bytes += kv;
     out.recurrent_bytes += recurrent;
     out.other_bytes += allocated > named ? allocated - named : 0;
+}
+
+uint64_t nemochonk_cache_host_bytes(const NemochonkCache & cache) {
+    return static_cast<uint64_t>(cache.draft_short_orig.capacity() * sizeof(int32_t) +
+                                 cache.draft_short_l2g.capacity() * sizeof(int32_t) +
+                                 cache.draft_short_g2l.capacity() * sizeof(int32_t) +
+                                 cache.draft_short_dirty.capacity() * sizeof(int32_t) +
+                                 cache.draft_short_dirty_mark.capacity() * sizeof(uint8_t));
 }
 
 }  // namespace
@@ -1363,15 +1769,30 @@ ModelBackend::MemoryReport NemochonkBackend::memory_report() const {
         report.cache.host = ggml_backend_buffer_is_host(cache_.buf);
         report.cache.capacity_tokens = cache_.max_ctx;
         report.cache.live_tokens = (batch_engine_ && batch_engine_->slot_count() > 1) ? -1 : cache_.cur_pos;
-        add_nemochonk_cache_memory(cache_, w_.n_layer, report.cache);
-        if (batch_engine_ && batch_engine_->has_cache1()) {
-            add_nemochonk_cache_memory(batch_engine_->cache1(), w_.n_layer, report.cache);
+        if (batch_engine_) {
+            const int n_caches = batch_engine_->cache_count();
+            for (int i = 0; i < n_caches; ++i) {
+                add_nemochonk_cache_memory(batch_engine_->cache_at(i), w_.n_layer, report.cache);
+            }
+        } else {
+            add_nemochonk_cache_memory(cache_, w_.n_layer, report.cache);
+        }
+        if (slot_states_.buf) {
+            report.cache.recurrent_bytes +=
+                static_cast<uint64_t>(ggml_backend_buffer_get_size(slot_states_.buf));
         }
         report.cache.host_state_bytes =
             (last_logits_.capacity() + pending_h_.capacity()) * sizeof(float);
         if (batch_engine_) {
             report.cache.host_state_bytes += batch_engine_->host_state_bytes();
+            const int n_caches = batch_engine_->cache_count();
+            for (int i = 0; i < n_caches; ++i) {
+                report.cache.host_state_bytes +=
+                    nemochonk_cache_host_bytes(batch_engine_->cache_at(i));
+            }
             batch_engine_->append_live_slots(report.cache.slots);
+        } else {
+            report.cache.host_state_bytes += nemochonk_cache_host_bytes(cache_);
         }
         for (int slot = 0; slot < PREFIX_SLOTS; ++slot) {
             const NemochonkSnapshot & d = displaced_snapshots_[slot];
@@ -1477,6 +1898,7 @@ void NemochonkBackend::shutdown() {
         free_nemochonk_snapshot(displaced_snapshots_[i]);
     }
     free_nemochonk_cache(cache_, expert_backend_);
+    free_nemochonk_slot_states(slot_states_);
     free_nemochonk_weights(w_);
     if (sched_) {
         ggml_backend_sched_free(sched_);

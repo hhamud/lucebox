@@ -71,6 +71,7 @@ public:
         return slots_.kv_restore_feasible(slot);
     }
     void retire(int slot) override;
+    bool clear_idle_slot(int slot) override;
     bool token_is_eos(int32_t token) const override;
     bool supports_images() const override;
     AdmitResult admit_images(uint64_t request_id,
@@ -91,6 +92,7 @@ public:
     bool arm_followup_capture(int slot, PrefixCaptureTicket ticket,
                               int restored_tokens) override;
     bool slot_committed_history(int slot, std::vector<int32_t> & out) const override;
+    int slot_prefilled_tokens(int slot) const override;
     PrefixStoreEvent capture_slot_prefix(int slot, PrefixCaptureTicket ticket) override;
     size_t estimate_prefix_state_bytes(int tokens) const override;
     bool drop_prefix_kv(PrefixStoreRef checkpoint) override;

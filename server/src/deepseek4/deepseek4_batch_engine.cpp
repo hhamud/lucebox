@@ -511,6 +511,14 @@ size_t DeepSeek4BatchEngine::offload_host_bytes() const {
     return total;
 }
 
+bool DeepSeek4BatchEngine::clear_idle_slot(int slot) {
+    (void)slot;
+    // Idle paged slots hold no per-slot GPU state to clear; warm GPU prefix
+    // blocks are pinned per RAM checkpoint and released via RAM clear /
+    // discard_prefix_store().
+    return false;
+}
+
 void DeepSeek4BatchEngine::append_live_slots(
         std::vector<ModelBackend::MemoryReport::LiveSlot> & out) const {
     const int cap = max_context();
@@ -829,6 +837,23 @@ bool DeepSeek4BatchEngine::slot_committed_history(
     out.assign(seq.sample_history.begin(),
                seq.sample_history.begin() + seq.cur_pos);
     return true;
+}
+
+int DeepSeek4BatchEngine::slot_prefilled_tokens(int slot) const {
+    if (slot < 0 || slot >= slots_.slot_count() || !slots_.is_active(slot) ||
+        slot_has_images_[static_cast<size_t>(slot)] || staging_in_flight(slot)) {
+        return 0;
+    }
+    for (const auto & pending : pending_images_) {
+        if (pending.slot == slot) return 0;
+    }
+    const BatchSlot & s = slots_.slot(slot);
+    if (s.parked() || !s.staged_tokens.empty() ||
+        s.cur_pos <= 0 || s.cur_pos >= s.prompt_len ||
+        s.cur_pos > static_cast<int>(s.sample_history.size())) {
+        return 0;
+    }
+    return s.cur_pos;
 }
 
 PrefixStoreEvent DeepSeek4BatchEngine::capture_slot_prefix(

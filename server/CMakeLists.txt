@@ -519,23 +519,6 @@ if(LUCE_GPU_BACKEND STREQUAL "hip" OR
     )
     target_include_directories(ggml-hip BEFORE PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/hip_compat)
-    if(LUCE_GPU_BACKEND STREQUAL "hip")
-        set(_luce_hip_guard_archs "${_luce_archs}")
-    else()
-        set(_luce_hip_guard_archs "${_luce_mixed_hip_archs}")
-    endif()
-    string(JOIN "," _luce_compiled_hip_archs_csv ${_luce_hip_guard_archs})
-    get_target_property(_ggml_hip_srcs ggml-hip SOURCES)
-    if(_ggml_hip_srcs)
-        foreach(_src IN LISTS _ggml_hip_srcs)
-            if(_src MATCHES "(^|/)ggml-cuda\\.cu$")
-                set_property(SOURCE "${_src}" TARGET_DIRECTORY ggml-hip APPEND PROPERTY
-                    COMPILE_DEFINITIONS "LUCE_COMPILED_HIP_ARCHS=\"${_luce_compiled_hip_archs_csv}\"")
-            endif()
-        endforeach()
-    endif()
-    unset(_ggml_hip_srcs)
-    unset(_luce_hip_guard_archs)
     # HIP's clang driver otherwise finds Ubuntu's older libamdhip64 before the
     # configured ROCm runtime when it expands --hip-link.
     get_filename_component(_luce_hip_runtime_dir "${hip_DIR}/../.." ABSOLUTE)
@@ -671,7 +654,6 @@ add_library(luce_common STATIC
     src/deepseek4/deepseek4_engram.cpp
     src/deepseek4/deepseek4_engram_apply.cpp
     src/deepseek4/deepseek4_snapshot.cpp
-    src/deepseek4/deepseek4_residual_dump.cpp
     src/deepseek4/deepseek4_roctx.cpp
     src/deepseek4/deepseek4_paged_cache.cpp
     src/deepseek4/deepseek4_batch_engine.cpp
@@ -922,8 +904,6 @@ if(LUCE_GPU_BACKEND STREQUAL "hip")
         target_sources(luce_common PRIVATE src/common/geometric_sampler_cuda.cu)
         set_source_files_properties(src/common/geometric_sampler_cuda.cu
             PROPERTIES LANGUAGE HIP)
-        set_property(SOURCE src/common/geometric_sampler_cuda.cu APPEND PROPERTY
-            COMPILE_DEFINITIONS "LUCE_COMPILED_HIP_ARCHS=\"${_luce_compiled_hip_archs_csv}\"")
         target_compile_definitions(luce_common PUBLIC LUCE_HAVE_GPU_SAMPLER=1)
     endif()
 elseif(LUCE_GPU_BACKEND STREQUAL "cuda")
@@ -1029,6 +1009,45 @@ endif()
 
 option(LUCE_TESTS "Build numerics tests" ON)
 option(LUCE_SERVER "Build luce_server + backend_ipc_daemon" ON)
+
+# Shared server implementation compiled once and linked by both luce_server and
+# test_server_unit (avoiding duplicate compilation of http_server.cpp et al.).
+if(LUCE_SERVER OR LUCE_TESTS)
+    find_package(CURL QUIET)
+    if(LUCE_SERVER AND NOT CURL_FOUND)
+        message(WARNING "CURL not found — building luce_server without passthrough proxy")
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/server/http_server.cpp")
+        add_library(luce_server_core OBJECT EXCLUDE_FROM_ALL
+            src/server/http_server.cpp
+            src/server/residency.cpp
+            src/server/swap_group.cpp
+            src/server/api_adapters.cpp
+            src/server/scheduler.cpp
+            src/server/model_card.cpp
+            src/server/prompt_normalize.cpp
+        )
+        target_include_directories(luce_server_core PRIVATE ${LUCE_SRC_INCLUDE_DIRS})
+        if(LUCE_GPU_BACKEND STREQUAL "hip")
+            target_compile_definitions(luce_server_core PRIVATE LUCE_BACKEND_HIP=1 GGML_USE_HIP)
+        else()
+            target_compile_definitions(luce_server_core PRIVATE
+                LUCE_BACKEND_CUDA=1
+                LUCE_CUDA_MIN_SM=${_luce_cuda_min_sm})
+        endif()
+        target_link_libraries(luce_server_core PRIVATE luce_common ggml ${LUCE_GGML_BACKEND_TARGET})
+        if(LUCE_GPU_BACKEND STREQUAL "cuda")
+            target_link_libraries(luce_server_core PRIVATE CUDA::cudart)
+        else()
+            target_link_libraries(luce_server_core PRIVATE hip::host)
+        endif()
+        if(CURL_FOUND)
+            target_compile_definitions(luce_server_core PUBLIC LUCE_HAS_CURL=1)
+            target_link_libraries(luce_server_core PUBLIC CURL::libcurl)
+        endif()
+    endif()
+endif()
+
 if(LUCE_TESTS)
     function(luce_add_ggml_gpu_executable target source)
         add_executable(${target} ${source})
@@ -1197,9 +1216,10 @@ if(LUCE_TESTS)
             target_compile_definitions(test_paged_attn_lanes PRIVATE GGML_USE_HIP)
             target_link_libraries(test_paged_attn_lanes PRIVATE hip::host)
         else()
-            find_package(CUDAToolkit REQUIRED)
             set_target_properties(test_paged_attn_lanes PROPERTIES CUDA_ARCHITECTURES "${_luce_archs}")
-            target_link_libraries(test_paged_attn_lanes PRIVATE CUDA::cudart)
+            target_link_libraries(test_paged_attn_lanes PRIVATE
+                ggml ggml-base ${LUCE_GGML_BACKEND_TARGET}
+                CUDA::cudart CUDA::cublas CUDA::cuda_driver)
         endif()
         target_include_directories(test_paged_attn_lanes PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/deps/llama.cpp/ggml/include
@@ -1216,7 +1236,6 @@ if(LUCE_TESTS)
             ${CMAKE_CURRENT_SOURCE_DIR}/deps/llama.cpp/ggml/include
             ${CMAKE_CURRENT_SOURCE_DIR}/deps/llama.cpp/ggml/src
             ${CMAKE_CURRENT_SOURCE_DIR}/src/common)
-        find_package(CUDAToolkit REQUIRED)
         target_link_libraries(bench_kvflash_page PRIVATE
             ${LUCE_GGML_BACKEND_TARGET} ggml ggml-base CUDA::cudart)
     endif()
@@ -1271,15 +1290,6 @@ if(LUCE_TESTS)
         target_link_libraries(test_ds4_mix_converter PRIVATE m)
     endif()
     list(APPEND _raw_unit_test_targets test_ds4_mix_converter)
-
-    add_executable(test_residual_dump
-        test/deepseek4/test_residual_dump.cpp
-        src/deepseek4/deepseek4_residual_dump.cpp)
-    target_include_directories(test_residual_dump PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/src
-        ${CMAKE_CURRENT_SOURCE_DIR}/test)
-    target_link_libraries(test_residual_dump PRIVATE ggml ggml-base ggml-cpu)
-    list(APPEND _raw_unit_test_targets test_residual_dump)
 
     if(LUCE_GPU_BACKEND STREQUAL "hip")
         add_executable(test_rocmfp4_hip_tail test/unit/test_rocmfp4_hip_tail.cpp)
@@ -1791,14 +1801,15 @@ if(LUCE_TESTS)
         list(APPEND _raw_unit_test_targets test_mmq_streamk_iq4_xs)
     endif()
     if(LUCE_GPU_BACKEND STREQUAL "cuda" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_turbo_wht_warp.cu")
-        find_package(CUDAToolkit REQUIRED)
         add_executable(test_turbo_wht_warp test/unit/test_turbo_wht_warp.cu)
         set_target_properties(test_turbo_wht_warp PROPERTIES CUDA_ARCHITECTURES "${_luce_archs}")
         target_include_directories(test_turbo_wht_warp PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/deps/llama.cpp/ggml/include
             ${CMAKE_CURRENT_SOURCE_DIR}/deps/llama.cpp/ggml/src
             ${CMAKE_CURRENT_SOURCE_DIR}/deps/llama.cpp/ggml/src/ggml-cuda)
-        target_link_libraries(test_turbo_wht_warp PRIVATE CUDA::cudart)
+        target_link_libraries(test_turbo_wht_warp PRIVATE
+            ggml ggml-base ${LUCE_GGML_BACKEND_TARGET}
+            CUDA::cudart CUDA::cublas CUDA::cuda_driver)
         list(APPEND _raw_unit_test_targets test_turbo_wht_warp)
     endif()
     if((LUCE_GPU_BACKEND STREQUAL "cuda" AND GGML_CUDA_GRAPHS) OR
@@ -1834,7 +1845,6 @@ if(LUCE_TESTS)
         endif()
         target_link_libraries(test_deepseek4_unit PRIVATE luce_common ggml ggml-cpu ${LUCE_GGML_BACKEND_TARGET} ggml-base)
         if(LUCE_GPU_BACKEND STREQUAL "cuda")
-            find_package(CUDAToolkit REQUIRED)
             target_link_libraries(test_deepseek4_unit PRIVATE CUDA::cudart)
         else()
             target_link_libraries(test_deepseek4_unit PRIVATE hip::host)
@@ -1847,7 +1857,6 @@ if(LUCE_TESTS)
         target_include_directories(test_ds41v_vision PRIVATE ${LUCE_SRC_INCLUDE_DIRS} ${CMAKE_CURRENT_SOURCE_DIR}/include)
         target_link_libraries(test_ds41v_vision PRIVATE luce_common ggml ggml-cpu ${LUCE_GGML_BACKEND_TARGET} ggml-base)
         if(LUCE_GPU_BACKEND STREQUAL "cuda")
-            find_package(CUDAToolkit REQUIRED)
             target_link_libraries(test_ds41v_vision PRIVATE CUDA::cudart)
         else()
             target_link_libraries(test_ds41v_vision PRIVATE hip::host)
@@ -1903,7 +1912,6 @@ if(LUCE_TESTS)
             target_link_libraries(test_ggml_rmsnorm_batch PRIVATE hip::host)
         else()
             target_compile_definitions(test_ggml_rmsnorm_batch PRIVATE GGML_USE_CUDA)
-            find_package(CUDAToolkit REQUIRED)
             target_link_libraries(test_ggml_rmsnorm_batch PRIVATE CUDA::cudart)
         endif()
     endif()
@@ -1924,7 +1932,6 @@ if(LUCE_TESTS)
             target_link_libraries(test_cluster_unit PRIVATE hip::host)
         else()
             target_compile_definitions(test_cluster_unit PRIVATE LUCE_BACKEND_CUDA=1)
-            find_package(CUDAToolkit REQUIRED)
             target_link_libraries(test_cluster_unit PRIVATE CUDA::cudart)
         endif()
     endif()
@@ -1937,7 +1944,6 @@ if(LUCE_TESTS)
             target_link_libraries(test_ggml_cluster_allreduce PRIVATE hip::host)
         else()
             target_compile_definitions(test_ggml_cluster_allreduce PRIVATE GGML_USE_CUDA)
-            find_package(CUDAToolkit REQUIRED)
             target_link_libraries(test_ggml_cluster_allreduce PRIVATE CUDA::cudart)
         endif()
     endif()
@@ -1957,7 +1963,6 @@ if(LUCE_TESTS)
         endif()
         target_link_libraries(test_ds4_load_transactional PRIVATE luce_common ggml ggml-cpu ${LUCE_GGML_BACKEND_TARGET} ggml-base)
         if(LUCE_GPU_BACKEND STREQUAL "cuda")
-            find_package(CUDAToolkit REQUIRED)
             target_link_libraries(test_ds4_load_transactional PRIVATE CUDA::cudart)
         else()
             target_link_libraries(test_ds4_load_transactional PRIVATE hip::host)
@@ -2000,8 +2005,8 @@ if(LUCE_TESTS)
         target_link_libraries(test_rocmfp3_mix_registry PRIVATE
             ggml ggml-base ${LUCE_GGML_BACKEND_TARGET})
         if(LUCE_GPU_BACKEND STREQUAL "cuda")
-            find_package(CUDAToolkit REQUIRED)
-            target_link_libraries(test_rocmfp3_mix_registry PRIVATE CUDA::cudart)
+            target_link_libraries(test_rocmfp3_mix_registry PRIVATE
+                CUDA::cudart CUDA::cublas CUDA::cuda_driver)
         else()
             target_link_libraries(test_rocmfp3_mix_registry PRIVATE hip::host)
         endif()
@@ -2027,7 +2032,6 @@ if(LUCE_TESTS)
         target_link_libraries(test_rocmfp_mix_slice_matvec PRIVATE
             ggml ggml-base ${LUCE_GGML_BACKEND_TARGET})
         if(LUCE_GPU_BACKEND STREQUAL "cuda")
-            find_package(CUDAToolkit REQUIRED)
             target_link_libraries(test_rocmfp_mix_slice_matvec PRIVATE CUDA::cudart)
         else()
             target_link_libraries(test_rocmfp_mix_slice_matvec PRIVATE hip::host)
@@ -2055,7 +2059,6 @@ if(LUCE_TESTS)
         target_link_libraries(test_rocmfp_mix_gateup_glu PRIVATE
             ggml ggml-base ${LUCE_GGML_BACKEND_TARGET})
         if(LUCE_GPU_BACKEND STREQUAL "cuda")
-            find_package(CUDAToolkit REQUIRED)
             target_link_libraries(test_rocmfp_mix_gateup_glu PRIVATE CUDA::cudart)
         else()
             target_link_libraries(test_rocmfp_mix_gateup_glu PRIVATE hip::host)
@@ -2084,8 +2087,8 @@ if(LUCE_TESTS)
         target_link_libraries(test_luce_lutvq_gpu PRIVATE
             ggml ggml-base ${LUCE_GGML_BACKEND_TARGET})
         if(LUCE_GPU_BACKEND STREQUAL "cuda")
-            find_package(CUDAToolkit REQUIRED)
-            target_link_libraries(test_luce_lutvq_gpu PRIVATE CUDA::cudart)
+            target_link_libraries(test_luce_lutvq_gpu PRIVATE
+                CUDA::cudart CUDA::cublas CUDA::cuda_driver)
         else()
             target_link_libraries(test_luce_lutvq_gpu PRIVATE hip::host)
         endif()
@@ -2109,7 +2112,6 @@ if(LUCE_TESTS)
         target_link_libraries(test_rocmfp_mix_glu_fusable PRIVATE
             ggml ggml-base ${LUCE_GGML_BACKEND_TARGET})
         if(LUCE_GPU_BACKEND STREQUAL "cuda")
-            find_package(CUDAToolkit REQUIRED)
             target_link_libraries(test_rocmfp_mix_glu_fusable PRIVATE CUDA::cudart)
         else()
             target_link_libraries(test_rocmfp_mix_glu_fusable PRIVATE hip::host)
@@ -2128,7 +2130,6 @@ if(LUCE_TESTS)
         endif()
         target_link_libraries(test_ds4_mix_registry_teardown PRIVATE luce_common ggml ggml-cpu ${LUCE_GGML_BACKEND_TARGET} ggml-base)
         if(LUCE_GPU_BACKEND STREQUAL "cuda")
-            find_package(CUDAToolkit REQUIRED)
             target_link_libraries(test_ds4_mix_registry_teardown PRIVATE CUDA::cudart)
         else()
             target_link_libraries(test_ds4_mix_registry_teardown PRIVATE hip::host)
@@ -2152,7 +2153,6 @@ if(LUCE_TESTS)
         endif()
         target_link_libraries(test_ds4_dmix_entry_validation PRIVATE luce_common ggml ggml-cpu ${LUCE_GGML_BACKEND_TARGET} ggml-base)
         if(LUCE_GPU_BACKEND STREQUAL "cuda")
-            find_package(CUDAToolkit REQUIRED)
             target_link_libraries(test_ds4_dmix_entry_validation PRIVATE CUDA::cudart)
         else()
             target_link_libraries(test_ds4_dmix_entry_validation PRIVATE hip::host)
@@ -2192,7 +2192,6 @@ if(LUCE_TESTS)
         endif()
         target_link_libraries(test_ds4_dspark_load PRIVATE luce_common ggml ggml-cpu ${LUCE_GGML_BACKEND_TARGET} ggml-base)
         if(LUCE_GPU_BACKEND STREQUAL "cuda")
-            find_package(CUDAToolkit REQUIRED)
             target_link_libraries(test_ds4_dspark_load PRIVATE CUDA::cudart)
         else()
             target_link_libraries(test_ds4_dspark_load PRIVATE hip::host)
@@ -2267,13 +2266,17 @@ if(LUCE_TESTS)
     # Guards the batched verify's QSA rows: one synthetic full-attention layer (no model file), each slot's rows
     # against consecutive T=1 decode steps, bit for bit. Compiles qwen4exp_graph.cpp into the test for its builders.
     add_executable(test_qwen4exp_batched_verify_qsa test/unit/test_qwen4exp_batched_verify_qsa.cpp)
-    target_include_directories(test_qwen4exp_batched_verify_qsa PRIVATE ${LUCE_SRC_INCLUDE_DIRS})
+    target_include_directories(test_qwen4exp_batched_verify_qsa PRIVATE
+        ${LUCE_SRC_INCLUDE_DIRS}
+        ${CMAKE_CURRENT_SOURCE_DIR}/deps/llama.cpp/ggml/src)
     target_link_libraries(test_qwen4exp_batched_verify_qsa PRIVATE luce_common ggml ggml-cpu ${LUCE_GGML_BACKEND_TARGET})
     add_test(NAME qwen4exp_batched_verify_qsa COMMAND test_qwen4exp_batched_verify_qsa)
     set_tests_properties(qwen4exp_batched_verify_qsa PROPERTIES LABELS gpu SKIP_RETURN_CODE 77)
     # LUCE_Q4_INDEXER_RECALL on one synthetic layer: position-indexed raw keys under a pool, query capture, pooling and picks.
     add_executable(test_qwen4exp_indexer_recall test/unit/test_qwen4exp_indexer_recall.cpp)
-    target_include_directories(test_qwen4exp_indexer_recall PRIVATE ${LUCE_SRC_INCLUDE_DIRS})
+    target_include_directories(test_qwen4exp_indexer_recall PRIVATE
+        ${LUCE_SRC_INCLUDE_DIRS}
+        ${CMAKE_CURRENT_SOURCE_DIR}/deps/llama.cpp/ggml/src)
     target_link_libraries(test_qwen4exp_indexer_recall PRIVATE luce_common ggml ggml-cpu ${LUCE_GGML_BACKEND_TARGET})
     add_test(NAME qwen4exp_indexer_recall COMMAND test_qwen4exp_indexer_recall)
     set_tests_properties(qwen4exp_indexer_recall PROPERTIES LABELS gpu SKIP_RETURN_CODE 77)
@@ -2523,7 +2526,6 @@ if(LUCE_TESTS)
         # test_dflash uses cuda*/hip* runtime calls directly for fast rollback,
         # peer access, and target-layer split copies. Link the selected runtime.
         if(LUCE_GPU_BACKEND STREQUAL "cuda")
-            find_package(CUDAToolkit REQUIRED)
             target_link_libraries(test_dflash PRIVATE CUDA::cudart)
         else()
             target_link_libraries(test_dflash PRIVATE hip::host)
@@ -2548,7 +2550,6 @@ if(LUCE_TESTS)
         endif()
         target_link_libraries(test_tokenizer_harness PRIVATE luce_common ggml ${LUCE_GGML_BACKEND_TARGET})
         if(LUCE_GPU_BACKEND STREQUAL "cuda")
-            find_package(CUDAToolkit REQUIRED)
             target_link_libraries(test_tokenizer_harness PRIVATE CUDA::cudart)
         else()
             target_link_libraries(test_tokenizer_harness PRIVATE hip::host)
@@ -2732,6 +2733,13 @@ if(LUCE_TESTS)
         set(_server_unit_sources
             test/unit/test_unit_main.cpp
             test/unit/test_server_unit.cpp
+            test/unit/test_server_unit_part2.cpp
+            test/unit/test_server_unit_part3.cpp
+            test/unit/test_server_unit_part4.cpp
+            test/unit/test_server_unit_part5.cpp
+            test/unit/test_server_unit_part6.cpp
+            test/unit/test_server_unit_part7.cpp
+            test/unit/test_server_unit_part8.cpp
             test/unit/test_model_routing.cpp
             test/unit/test_luce_engine.cpp
             test/unit/test_paged_kv_offload.cpp
@@ -2771,6 +2779,7 @@ if(LUCE_TESTS)
             test/unit/test_qwen35_swap_snapshot_cache.cpp
             test/unit/test_qwen35_single_replay_graph.cpp
             test/unit/test_sampled_verify.cpp
+            test/unit/test_nemochonk_shortlist.cpp
             test/unit/test_ddtree_tau.cpp
             test/pflash/test_pflash_drafter_ipc.cpp
             test/pflash/test_pflash_selection.cpp
@@ -2803,7 +2812,9 @@ if(LUCE_TESTS)
             test/unit/test_meta_buffer_oom.cpp
             test/unit/test_tensor_file_reader.cpp
             test/unit/test_lora.cpp
-            test/unit/test_context_prune.cpp)
+            test/unit/test_context_prune.cpp
+            test/unit/test_nemochonk_residency.cpp
+            test/unit/test_muse_glimmer_residency.cpp)
         # Swap groups are POSIX only (flock, kill, sockets).
         if(NOT WIN32)
             list(APPEND _server_unit_sources test/unit/test_swap_group.cpp)
@@ -2815,14 +2826,6 @@ if(LUCE_TESTS)
                 test/unit/test_draft_topk_cuda.cpp)
         endif()
         add_executable(test_server_unit ${_server_unit_sources})
-        target_sources(test_server_unit PRIVATE
-            src/server/http_server.cpp
-            src/server/residency.cpp
-            src/server/swap_group.cpp
-            src/server/api_adapters.cpp
-            src/server/scheduler.cpp
-            src/server/model_card.cpp
-            src/server/prompt_normalize.cpp)
         target_include_directories(test_server_unit PRIVATE
             ${LUCE_SRC_INCLUDE_DIRS}
             ${CMAKE_CURRENT_SOURCE_DIR}/deps/llama.cpp/ggml/src
@@ -2835,16 +2838,10 @@ if(LUCE_TESTS)
                 LUCE_BACKEND_CUDA=1
                 LUCE_CUDA_MIN_SM=${_luce_cuda_min_sm})
         endif()
-        if(CURL_FOUND)
-            target_compile_definitions(test_server_unit PRIVATE LUCE_HAS_CURL=1)
-        endif()
         # The chat golden corpus (test/chat_golden), read at run time.
         target_compile_definitions(test_server_unit PRIVATE
             LUCE_CHAT_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/chat_golden")
-        if(CURL_FOUND)
-            target_link_libraries(test_server_unit PRIVATE CURL::libcurl)
-        endif()
-        target_link_libraries(test_server_unit PRIVATE luce_common ggml ${LUCE_GGML_BACKEND_TARGET})
+        target_link_libraries(test_server_unit PRIVATE luce_server_core luce_common ggml ${LUCE_GGML_BACKEND_TARGET})
         if(WIN32)
             target_link_libraries(test_server_unit PRIVATE ws2_32)
         endif()
@@ -2852,7 +2849,6 @@ if(LUCE_TESTS)
             target_link_libraries(test_server_unit PRIVATE pthread)
         endif()
         if(LUCE_GPU_BACKEND STREQUAL "cuda")
-            find_package(CUDAToolkit REQUIRED)
             target_link_libraries(test_server_unit PRIVATE CUDA::cudart)
         else()
             target_link_libraries(test_server_unit PRIVATE hip::host)
@@ -2862,9 +2858,7 @@ if(LUCE_TESTS)
             # host. Register one aggregate test instead; CMake prepends the
             # target's CROSSCOMPILING_EMULATOR when one is configured.
             add_test(NAME server_unit COMMAND test_server_unit)
-            set_tests_properties(server_unit PROPERTIES
-                ENVIRONMENT "ROCR_VISIBLE_DEVICES=;HIP_VISIBLE_DEVICES=-1;CUDA_VISIBLE_DEVICES=;LUCE_GPU_SAMPLE=0"
-                LABELS cpu)
+            set_tests_properties(server_unit PROPERTIES LABELS cpu)
         else()
             set(_server_unit_ctest_generated
                 "${CMAKE_CURRENT_BINARY_DIR}/test_server_unit_discovered_tests.cmake")
@@ -2881,7 +2875,6 @@ if(LUCE_TESTS)
                     -DCTEST_FILE=${_server_unit_ctest_generated}
                     -DTEST_PREFIX=test_server_unit.
                     -DTEST_LABELS=cpu
-                    -DTEST_HIDE_GPU=ON
                     -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/DiscoverCppUnitTests.cmake
                 VERBATIM
                 COMMENT "Discovering CppUnitTestFramework tests for test_server_unit")
@@ -2893,8 +2886,7 @@ if(LUCE_TESTS)
         add_test(NAME server_unit_qwen35_mask_full_width
             COMMAND test_server_unit Qwen35MaskUploadFixture)
         set_tests_properties(server_unit_qwen35_mask_full_width PROPERTIES
-            ENVIRONMENT "LUCE_QWEN35_MASK_FULL_WIDTH=1;ROCR_VISIBLE_DEVICES=;HIP_VISIBLE_DEVICES=-1;CUDA_VISIBLE_DEVICES=;LUCE_GPU_SAMPLE=0"
-            LABELS cpu)
+            ENVIRONMENT "LUCE_QWEN35_MASK_FULL_WIDTH=1" LABELS cpu)
         unset(_server_unit_sources)
         list(APPEND _raw_unit_test_targets test_server_unit)
         list(APPEND _luce_cpu_test_targets test_server_unit)
@@ -2932,7 +2924,6 @@ if(LUCE_TESTS)
             ggml-base
             ${LUCE_GGML_BACKEND_TARGET})
         if(LUCE_GPU_BACKEND STREQUAL "cuda")
-            find_package(CUDAToolkit REQUIRED)
             target_link_libraries(test_model_smoke PRIVATE CUDA::cudart)
         else()
             target_link_libraries(test_model_smoke PRIVATE hip::host)
@@ -3454,19 +3445,8 @@ if(LUCE_SERVER)
 
     # ─── luce_server: native C++ HTTP server ─────────────────────────
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/server/server_main.cpp")
-        find_package(CURL QUIET)
-        if(NOT CURL_FOUND)
-            message(WARNING "CURL not found — building luce_server without passthrough proxy")
-        endif()
         add_executable(luce_server
             src/server/server_main.cpp
-            src/server/http_server.cpp
-            src/server/residency.cpp
-            src/server/swap_group.cpp
-            src/server/api_adapters.cpp
-            src/server/scheduler.cpp
-            src/server/model_card.cpp
-            src/server/prompt_normalize.cpp
         )
         target_include_directories(luce_server PRIVATE ${LUCE_SRC_INCLUDE_DIRS})
         # This script executes the server directly on the build host.
@@ -3500,20 +3480,15 @@ if(LUCE_SERVER)
             endif()
         endif()
         if(NOT WIN32)
-            target_link_libraries(luce_server PRIVATE luce_common ggml ${LUCE_GGML_BACKEND_TARGET} pthread)
+            target_link_libraries(luce_server PRIVATE luce_server_core luce_common ggml ${LUCE_GGML_BACKEND_TARGET} pthread)
         else()
-            target_link_libraries(luce_server PRIVATE luce_common ggml ${LUCE_GGML_BACKEND_TARGET} ws2_32)
-        endif()
-        if(CURL_FOUND)
-            target_compile_definitions(luce_server PRIVATE LUCE_HAS_CURL=1)
-            target_link_libraries(luce_server PRIVATE CURL::libcurl)
+            target_link_libraries(luce_server PRIVATE luce_server_core luce_common ggml ${LUCE_GGML_BACKEND_TARGET} ws2_32)
         endif()
         if(TARGET luce_moss_image)
             target_compile_definitions(luce_server PRIVATE LUCE_MOSS_IMAGE=1)
             target_link_libraries(luce_server PRIVATE luce_moss_image)
         endif()
         if(LUCE_GPU_BACKEND STREQUAL "cuda")
-            find_package(CUDAToolkit REQUIRED)
             target_link_libraries(luce_server PRIVATE CUDA::cudart)
         else()
             target_link_libraries(luce_server PRIVATE hip::host)
@@ -3570,7 +3545,6 @@ if(LUCE_SERVER)
             target_link_libraries(backend_ipc_daemon PRIVATE luce_common ggml ${LUCE_GGML_BACKEND_TARGET} ws2_32)
         endif()
         if(LUCE_GPU_BACKEND STREQUAL "cuda")
-            find_package(CUDAToolkit REQUIRED)
             target_link_libraries(backend_ipc_daemon PRIVATE CUDA::cudart)
         else()
             target_link_libraries(backend_ipc_daemon PRIVATE hip::host)
@@ -3587,33 +3561,23 @@ if(LUCE_TESTS)
         if(NOT _luce_cpu_test_jobs OR _luce_cpu_test_jobs LESS 1)
             set(_luce_cpu_test_jobs 4)
         endif()
-        set(_luce_check_cpu_script "${CMAKE_CURRENT_BINARY_DIR}/run_check_cpu.cmake")
-        file(WRITE "${_luce_check_cpu_script}"
-            "if(DEFINED ENV{CTEST_PARALLEL_LEVEL} AND NOT \"\$ENV{CTEST_PARALLEL_LEVEL}\" STREQUAL \"\")\n"
-            "    set(_parallel_args \"\")\n"
-            "else()\n"
-            "    set(_parallel_args --parallel \"${_luce_cpu_test_jobs}\")\n"
-            "endif()\n"
-            "execute_process(\n"
-            "    COMMAND \"${CMAKE_COMMAND}\" -E env\n"
-            "        \"ROCR_VISIBLE_DEVICES=\"\n"
-            "        \"HIP_VISIBLE_DEVICES=-1\"\n"
-            "        \"CUDA_VISIBLE_DEVICES=\"\n"
-            "        \"LUCE_GPU_SAMPLE=0\"\n"
-            "        \"${CMAKE_CTEST_COMMAND}\" --output-on-failure \${_parallel_args} -L cpu --no-tests=error\n"
-            "    WORKING_DIRECTORY \"${CMAKE_CURRENT_BINARY_DIR}\"\n"
-            "    RESULT_VARIABLE _rc\n"
-            ")\n"
-            "if(NOT _rc EQUAL 0)\n"
-            "    message(FATAL_ERROR \"ctest failed with exit code \${_rc}\")\n"
-            "endif()\n"
-        )
+        set(_luce_check_cpu_server_arg)
+        if(TARGET test_server_unit AND NOT CMAKE_CROSSCOMPILING)
+            set(_luce_check_cpu_server_arg
+                -DSERVER_UNIT_EXECUTABLE=$<TARGET_FILE:test_server_unit>
+                -DSERVER_UNIT_BATCH_COUNT=24)
+        endif()
         add_custom_target(check-cpu
-            COMMAND ${CMAKE_COMMAND} -P "${_luce_check_cpu_script}"
+            COMMAND ${CMAKE_COMMAND}
+                -DCTEST_EXECUTABLE=${CMAKE_CTEST_COMMAND}
+                -DBUILD_DIR=${CMAKE_CURRENT_BINARY_DIR}
+                -DDEFAULT_JOBS=${_luce_cpu_test_jobs}
+                ${_luce_check_cpu_server_arg}
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/RunCheckCpu.cmake
             COMMENT "Building and running the CPU-only unit subset"
             USES_TERMINAL)
         add_dependencies(check-cpu ${_luce_cpu_test_targets})
-        unset(_luce_check_cpu_script)
+        unset(_luce_check_cpu_server_arg)
         unset(_luce_cpu_test_jobs)
     endif()
     unset(_luce_cpu_test_targets)

@@ -45,7 +45,10 @@ jobs:
       windows: ${{ steps.plan.outcome == 'success' && steps.plan.outputs.windows || '' }}
       dgx: ${{ steps.plan.outcome == 'success' && steps.plan.outputs.dgx || '' }}
       gpu: ${{ steps.plan.outcome == 'success' && steps.plan.outputs.gpu || '' }}
-      qwen38: ${{ steps.plan.outcome == 'success' && steps.plan.outputs.qwen38 || '' }}
+      muse: ${{ steps.plan.outcome == 'success' && steps.plan.outputs.muse || '' }}
+      luceloop: ${{ steps.plan.outcome == 'success' && steps.plan.outputs.luceloop || '' }}
+      qwen4: ${{ steps.plan.outcome == 'success' && steps.plan.outputs.qwen4 || '' }}
+      nemochonk: ${{ steps.plan.outcome == 'success' && steps.plan.outputs.nemochonk || '' }}
       ds41: ${{ steps.plan.outcome == 'success' && steps.plan.outputs.ds41 || '' }}
     steps:
       # A pull request checks out its merge commit: parent 1 is main, so the diff
@@ -62,10 +65,17 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
         run: |
+          manual_only=()
+          # TEMPORARY (2026-12-30): dgx-gb10 is offline; keep plan summary honest.
+          # Remove this block alongside the gpu-tests workflow_dispatch guard below
+          # once dgx-gb10 (or lucebox-rtx3090) is back online.
+          if [ "$EVENT" != workflow_dispatch ]; then
+            manual_only+=(--manual-only dgx)
+          fi
           if [ "$EVENT" = pull_request ]; then
-            python3 .github/ci/ci_plan.py --base HEAD^1 --head HEAD >> "$GITHUB_OUTPUT"
+            python3 .github/ci/ci_plan.py --base HEAD^1 --head HEAD "${manual_only[@]}" >> "$GITHUB_OUTPUT"
           else
-            python3 .github/ci/ci_plan.py --full >> "$GITHUB_OUTPUT"
+            python3 .github/ci/ci_plan.py --full "${manual_only[@]}" >> "$GITHUB_OUTPUT"
           fi
 
   uv-workspace:
@@ -79,22 +89,32 @@ jobs:
       # setup-uv reads uv's version list from raw.githubusercontent.com once, with a
       # fixed 5-second timeout and no retry (an exact version still reads it, to find
       # the download), so a slow fetch fails the job before any work. Try it twice.
+      # Disable prune-cache because `uv cache prune --ci` strips pre-built wheels
+      # (leaving an empty ~2 KB cache when all deps are wheels), and only write the
+      # cache from refs/heads/main so off-main runs never write isolated ref-scoped
+      # entries into the 10 GB repo-wide Actions cache quota.
       - id: setup-uv
         uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
         continue-on-error: true
         with:
           version: "0.11.x"
           enable-cache: true
+          prune-cache: false
+          save-cache: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
           cache-dependency-glob: "uv.lock"
       - if: steps.setup-uv.outcome == 'failure'
         uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
         with:
           version: "0.11.x"
           enable-cache: true
+          prune-cache: false
+          save-cache: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
           cache-dependency-glob: "uv.lock"
 
       - name: Verify uv lockfile and workspace sync
-        # Installs dev tooling in the same sync pass (skipping the torch wheel;
+        # Installs dev tooling in the same sync pass; check_uv_workspace.sh
+        # expands `--no-install-package torch` from uv.lock to also skip
+        # torch-only transitive GPU wheels (~3.1 GB unused on this CPU runner;
         # build-megakernel below runs the cu128 torch sync).
         env:
           UV_WORKSPACE_SYNC_ARGS: "--extra dev --no-install-package torch"
@@ -119,20 +139,55 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
-      SCCACHE_GHA_ENABLED: "true"
+      CCACHE_MAXSIZE: 1.5G
+      CCACHE_COMPRESS: "1"
+      CCACHE_NOHASHDIR: "true"
+      CCACHE_COMPILERCHECK: content
+      CCACHE_SLOPPINESS: time_macros,include_file_mtime
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
 
-      - name: Set up sccache
-        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - name: Install ccache 4.14.3
+        # Direct-mode ccache hits nvcc .cu files in milliseconds without
+        # sccache's per-file nvcc --dryrun / host-preprocess / fatbinary split.
+        run: |
+          cache_dir="$RUNNER_TEMP/ccache-linux-cuda"
+          mkdir -p "$RUNNER_TEMP/ccache-bin" "$cache_dir"
+          echo "CCACHE_DIR=$cache_dir" >> "$GITHUB_ENV"
+          echo "CCACHE_BASEDIR=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+          url="https://github.com/ccache/ccache/releases/download/v4.14.3/ccache-4.14.3-linux-x86_64-musl-static.tar.xz"
+          sha="d553fac006ed93a37342cee9228cf4e13dd66690fa1a8075c54c7bace9b72ae6"
+          tmp="$RUNNER_TEMP/ccache.tar.xz"
+          curl -fsSL "$url" -o "$tmp"
+          echo "$sha  $tmp" | sha256sum -c -
+          tar -xJf "$tmp" -C "$RUNNER_TEMP"
+          mv "$RUNNER_TEMP/ccache-4.14.3-linux-x86_64-musl-static/ccache" "$RUNNER_TEMP/ccache-bin/ccache"
+          chmod +x "$RUNNER_TEMP/ccache-bin/ccache"
+          echo "$RUNNER_TEMP/ccache-bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/ccache-bin/ccache" --version
 
-      - name: Add a last-resort Ubuntu mirror outside Canonical's DNS
+      # Trusted-writer cache policy: only refs/heads/main saves the shared
+      # ccache that all PRs inherit; PRs, merge_group, and off-main runs stay
+      # strictly read-only so they never consume the 10 GB repo cache quota.
+      - name: Restore ccache
+        id: restore-ccache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache-linux-cuda
+          key: ccache-linux-cuda128-sm86-${{ github.sha }}
+          restore-keys: |
+            ccache-linux-cuda128-sm86-
+
+      - name: Configure apt mirror and fast dpkg unpack
         # The CUDA install below runs apt. The runner reads its Ubuntu mirrors from
         # /etc/apt/apt-mirrors.txt and tries them in priority order, but all three are
         # ubuntu.com names, so a Canonical DNS outage fails every apt install. kernel.org
         # mirrors the same signed archive (apt still checks it against the Ubuntu keys) and
-        # is only reached when the three runner mirrors fail.
-        run: printf 'https://mirrors.edge.kernel.org/ubuntu/\tpriority:4\n' | sudo tee -a /etc/apt/apt-mirrors.txt
+        # is only reached when the three runner mirrors fail. force-unsafe-io skips per-file
+        # fsync during dpkg unpack on ephemeral CI runners.
+        run: |
+          printf 'https://mirrors.edge.kernel.org/ubuntu/\tpriority:4\n' | sudo tee -a /etc/apt/apt-mirrors.txt
+          printf 'force-unsafe-io\n' | sudo tee /etc/dpkg/dpkg.cfg.d/99-unsafe-io >/dev/null
 
       - uses: Jimver/cuda-toolkit@3d45d157f327c09c04b50ee6ccdea2d9d017ec76 # v0.2.35
         with:
@@ -158,18 +213,19 @@ jobs:
 
       - name: Build luce (smoke + server)
         run: |
+          ccache -z
           cd server
           gen=()
           command -v ninja >/dev/null && gen=(-G Ninja)
           cmake -B build "${gen[@]}" \
-            -DCMAKE_CUDA_ARCHITECTURES="86" \
+            -DCMAKE_CUDA_ARCHITECTURES="86-real" \
             -DLUCE_ENABLE_BSA=OFF \
             -DLUCE_FA_ALL_QUANTS=OFF \
             -DGGML_CCACHE=OFF \
             -DLUCE_IMAGE_CODECS_CACHE_DIR="$RUNNER_TEMP/image-codecs-cache" \
-            -DCMAKE_C_COMPILER_LAUNCHER=sccache \
-            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
-            -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
             -DCMAKE_BUILD_TYPE=Release
           # Compile-only coverage for GPU/model tests the hosted runner can't run.
           cmake --build build --target \
@@ -179,8 +235,18 @@ jobs:
 
       - name: Build and run C++ CPU unit tests
         # check-cpu builds every test labeled `cpu` in CMakeLists.txt and runs
-        # `ctest -L cpu`, so a new CPU-safe test needs no edit here.
-        run: cmake --build server/build --target check-cpu -j$(nproc)
+        # the CPU-safe suite (batched for test_server_unit to avoid ~1,400
+        # separate process startups).
+        run: |
+          cmake --build server/build --target check-cpu -j$(nproc)
+          ccache -s
+
+      - name: Save ccache (main only)
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.restore-ccache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache-linux-cuda
+          key: ccache-linux-cuda128-sm86-${{ github.sha }}
 
   build-megakernel:
     name: Build megakernel (uv sync --extra megakernel)
@@ -194,8 +260,10 @@ jobs:
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
 
-      - name: Add a last-resort Ubuntu mirror outside Canonical's DNS
-        run: printf 'https://mirrors.edge.kernel.org/ubuntu/\tpriority:4\n' | sudo tee -a /etc/apt/apt-mirrors.txt
+      - name: Configure apt mirror and fast dpkg unpack
+        run: |
+          printf 'https://mirrors.edge.kernel.org/ubuntu/\tpriority:4\n' | sudo tee -a /etc/apt/apt-mirrors.txt
+          printf 'force-unsafe-io\n' | sudo tee /etc/dpkg/dpkg.cfg.d/99-unsafe-io >/dev/null
 
       - uses: Jimver/cuda-toolkit@3d45d157f327c09c04b50ee6ccdea2d9d017ec76 # v0.2.35
         with:
@@ -216,18 +284,21 @@ jobs:
           } >> "$GITHUB_ENV"
 
       # Twice, as in uv-workspace: one slow read of uv's version list fails setup-uv.
-      # Omit uv cache here so the ~2.5 GB cu128 torch wheel doesn't compete with
-      # sccache for the 10 GB GHA cache quota (this job only runs when megakernel
-      # or workspace deps change, and downloading torch takes ~25s).
+      # Explicitly disable uv cache (setup-uv v8 enables caching by default) so the
+      # ~2.5 GB cu128 torch wheel never competes with sccache for the 10 GB GHA cache
+      # quota (this job only runs when megakernel or workspace deps change, and
+      # downloading torch takes ~25s).
       - id: setup-uv
         uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
         continue-on-error: true
         with:
           version: "0.11.x"
+          enable-cache: false
       - if: steps.setup-uv.outcome == 'failure'
         uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
         with:
           version: "0.11.x"
+          enable-cache: false
 
       - name: Populate venv with cu128 torch + setuptools
         # First pass: install the workspace's default deps. luce declares
@@ -287,8 +358,13 @@ jobs:
     # do not weaken the approval policy while this job runs fork code.
     # Gate only on the fast plan step, not uv-workspace or the hosted CPU build,
     # so NVIDIA verification starts immediately in parallel.
+    # TEMPORARY (2026-12-30): dgx-gb10 has been offline since ~2026-12-17,
+    # leaving every C++ CI run queued for 24h until auto-cancellation. Only
+    # manual dispatch runs until dgx-gb10 (or lucebox-rtx3090) is back; drop
+    # both this event_name check and the `--manual-only dgx` block in `plan`
+    # to restore automatic PR and main verification.
     needs: [plan]
-    if: ${{ !cancelled() && needs.plan.outputs.dgx != 'false' }}
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && needs.plan.outputs.dgx != 'false' }}
     strategy:
       fail-fast: false
       matrix:
@@ -487,10 +563,8 @@ jobs:
       CCACHE_MAXSIZE: 30G
       CCACHE_NOHASHDIR: "true"
       CCACHE_SLOPPINESS: time_macros,include_file_mtime
-      # The models this box serves: Qwen 3.8 27B (qwen35 architecture, as the target
-      # loader expects) and DeepSeek V4.1 Flash 1214's DSpark drafter (the 388 GB
-      # model itself runs only across both GPUs; serve-smoke-amd below serves it).
-      LUCE_TEST_MODEL_QWEN35: /opt/models/Qwen3.8-27B-UD-IQ4_XS.gguf
+      # DeepSeek V4.1 Flash 1214's DSpark drafter for the per-device forward check
+      # below (full model serving runs in serve-smoke-amd).
       LUCE_TEST_MODEL_DEEPSEEK41_DRAFT: /opt/models/DeepSeek-V4.1-Flash-1214-DSpark-draft-MXFP4-Q8.gguf
     # Collapse queued main pushes per arch (at most one active + one pending) so
     # rapid merges don't pile redundant ROCm builds, while keeping each PR run
@@ -689,21 +763,12 @@ jobs:
           "$RUNNER_TEMP/rocmfp-build/test_capture_safe_copies"
 
       - name: Model files are on the box
-        # A model-backed test skips, and the step passes, when its file is missing:
-        # Qwen 3.6's smoke load skipped that way on every run once the file was gone.
+        # Fail fast if the DSpark drafter weights are missing or unreadable.
         run: |
-          for model in "$LUCE_TEST_MODEL_QWEN35" "$LUCE_TEST_MODEL_DEEPSEEK41_DRAFT"; do
-            [ -r "$model" ] || { echo "::error::$model is missing or not readable by $(id -un)"; exit 1; }
-          done
-
-      - name: Run model-backed ROCm tests
-        if: matrix.arch == 'gfx1151'
-        shell: bash .github/ci/box_step.sh {0}
-        run: |
-          ctest --test-dir "$RUNNER_TEMP/rocmfp-build" \
-            --output-on-failure \
-            -R '^test_model_smoke\.SmokeLoadTarget\.LoadsConfiguredModel$' \
-            --no-tests=error
+          [ -r "$LUCE_TEST_MODEL_DEEPSEEK41_DRAFT" ] || {
+            echo "::error::$LUCE_TEST_MODEL_DEEPSEEK41_DRAFT is missing or not readable by $(id -un)"
+            exit 1
+          }
 
       - name: Load DeepSeek V4.1's DSpark drafter and run its forward
         # The drafter's bindings and a forward that must come out finite, on each GPU.
@@ -758,21 +823,21 @@ jobs:
             -R 'rocmfpx_reference|rocmfpx_mmq|deepseek4_mmid_grouped_cuda'
 
   serve-smoke-amd:
-    name: Serve Qwen 3.8 27B and DeepSeek V4.1 Flash (ROCm)
-    # The two models a ROCm CI box serves, started as Lucebox Manage starts them, each
-    # asked to count to 30 with its drafter's drafts accepted (.github/ci/serve_smoke.sh).
-    # Qwen 3.8 27B runs on the R9700 with the DFlash2 drafter, eight at once. DeepSeek
-    # V4.1 Flash (December 1214 Fast MIX10 build, 388 GB) runs across both GPUs and
-    # the SSD (the ds41-halo profile), with the 1214 DSpark drafter; it replaces the
-    # V4 the per-device job loaded for ds4_load_transactional, a qtype-105 load V4.1
-    # files (qtype 107) cannot run. Uses the `lucebox-rocm-serve` capability label so
-    # only boxes with the full 388 GB DS4.1 weights staged accept this job. Runs after
-    # gpu-tests-amd so a kernel failure stops it before the model loads. Each model's
-    # step runs when plan says the change can affect it.
+    name: Serve supported models (ROCm)
+    # Serves the supported Lucebox models as Lucebox Manage starts them, asking
+    # each to count to 30 with its drafter's drafts accepted (.github/ci/serve_smoke.sh).
+    # Packed into one job so luce_server builds once per run; ordered fastest-first
+    # (Muse 30B -> LuceLoop 26B -> LuceQwen4 35B -> Mistral 5 Nano 95B -> DeepSeek
+    # V4.1 Flash 388 GB) so shared regressions fail fast. Uses `lucebox-rocm-serve`
+    # so only boxes with all staged weights accept this job. Runs after gpu-tests-amd
+    # so kernel failures stop before loading weights. Each model runs only when
+    # ci_plan.py says the change can affect it.
     needs: [gpu-tests-amd, plan]
     if: >-
       ${{ !cancelled() && needs.gpu-tests-amd.result == 'success' &&
-      (needs.plan.outputs.qwen38 != 'false' || needs.plan.outputs.ds41 != 'false') }}
+      (needs.plan.outputs.muse != 'false' || needs.plan.outputs.luceloop != 'false' ||
+       needs.plan.outputs.qwen4 != 'false' || needs.plan.outputs.nemochonk != 'false' ||
+       needs.plan.outputs.ds41 != 'false') }}
     runs-on: [self-hosted, lucebox-rocm-serve]
     # Up to 120 minutes waiting for development work on the box, and room to
     # rerun GPU serve steps stopped for it (.github/ci/box_step.sh).
@@ -784,8 +849,11 @@ jobs:
       CCACHE_MAXSIZE: 30G
       CCACHE_NOHASHDIR: "true"
       CCACHE_SLOPPINESS: time_macros,include_file_mtime
-      LUCE_TEST_MODEL_QWEN38: /opt/models/Qwen3.8-27B-UD-IQ4_XS.gguf
-      LUCE_TEST_MODEL_QWEN38_DRAFT: /opt/models/Qwen3.8-27B-DFlash2-Q8_0.gguf
+      LUCE_TEST_MODEL_MUSE: /opt/models/muse-glimmer-1.5-30b/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
+      LUCE_TEST_MODEL_MUSE_DRAFT: /opt/models/muse-glimmer-1.5-30b/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
+      LUCE_TEST_MODEL_LUCELOOP: /opt/models/luceloop-26b-fast/LuceLoop-26B-Fast-IQ4_NL.gguf
+      LUCE_TEST_MODEL_QWEN4: /opt/models/luceqwen4-35b-fast/LuceQwen4-35B-Fast-IQ4_NL-00001-of-00002.gguf
+      LUCE_TEST_MODEL_NEMOCHONK: /opt/models/nemochonk-nano-95b/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf
       LUCE_TEST_MODEL_DEEPSEEK41: /opt/models/DeepSeek-V4.1-Flash-1214-Fast-ROCMFP2S-MIX10-IM1214.gguf
       LUCE_TEST_MODEL_DEEPSEEK41_DRAFT: /opt/models/DeepSeek-V4.1-Flash-1214-DSpark-draft-MXFP4-Q8.gguf
     # No job concurrency group, as in gpu-tests: each runner executes one job at a
@@ -842,9 +910,8 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Build luce_server for the R9700 and the Strix Halo
-        # The build server/docs/DS41.md gives for this recipe. PRs compile with
-        # FA_ALL_QUANTS=OFF for speed; main/merge_group/dispatch keep the default
-        # ON so full mixed-quant HIP FlashAttention retains CI compile coverage.
+        # PRs compile with FA_ALL_QUANTS=OFF for speed; main/merge_group/dispatch
+        # keep ON so full mixed-quant HIP FlashAttention retains CI compile coverage.
         shell: bash .github/ci/box_step.sh {0}
         env:
           FA_ALL_QUANTS: ${{ github.event_name == 'pull_request' && 'OFF' || 'ON' }}
@@ -873,17 +940,47 @@ jobs:
           cmake --build "$RUNNER_TEMP/serve-build" --target luce_server --parallel "$jobs"
           ccache -s
 
-      - name: Serve Qwen 3.8 27B with DFlash2, eight at once
-        # The model card's default profile on the R9700 (qwen38-r9700, a
-        # 204,800-token context) with Lucebox Manage's batching on top.
-        if: needs.plan.outputs.qwen38 != 'false'
+      - name: Serve Muse Glimmer 1.5 30B with DFlash2, eight at once
+        # Concurrent R9700 profile (paged attention + batched DFlash2).
+        if: needs.plan.outputs.muse != 'false'
         shell: bash .github/ci/box_step.sh {0}
         env:
-          SERVE_SMOKE_PROFILE: qwen38-r9700
+          SERVE_SMOKE_PROFILE: muse-r9700-concurrent
         run: |
-          .github/ci/serve_smoke.sh qwen3.8-27b 8 "$RUNNER_TEMP/serve-build/luce_server" \
-            "$LUCE_TEST_MODEL_QWEN38" --draft "$LUCE_TEST_MODEL_QWEN38_DRAFT" \
-            --paged-attention --max-concurrency 8 --kv-pool-tokens 204800
+          .github/ci/serve_smoke.sh muse-glimmer-1.5-30b 8 "$RUNNER_TEMP/serve-build/luce_server" \
+            "$LUCE_TEST_MODEL_MUSE" --draft "$LUCE_TEST_MODEL_MUSE_DRAFT" \
+            --profile muse-r9700-concurrent
+
+      - name: Serve LuceLoop 26B Fast with DSpark
+        # Default dual-GPU profile (inkling2-r9700-strix) with auto-discovered mtp.safetensors.
+        if: needs.plan.outputs.luceloop != 'false'
+        shell: bash .github/ci/box_step.sh {0}
+        env:
+          SERVE_SMOKE_PROFILE: inkling2-r9700-strix
+        run: |
+          .github/ci/serve_smoke.sh luceloop-26b-fast 1 "$RUNNER_TEMP/serve-build/luce_server" \
+            "$LUCE_TEST_MODEL_LUCELOOP"
+
+      - name: Serve LuceQwen4 35B Fast with embedded MTP, ten at once
+        # Default dual-GPU concurrency profile (luceqwen4-35b-r9700-strix-concurrency).
+        if: needs.plan.outputs.qwen4 != 'false'
+        shell: bash .github/ci/box_step.sh {0}
+        env:
+          SERVE_SMOKE_PROFILE: luceqwen4-35b-r9700-strix-concurrency
+        run: |
+          .github/ci/serve_smoke.sh luceqwen4-35b-fast 10 "$RUNNER_TEMP/serve-build/luce_server" \
+            "$LUCE_TEST_MODEL_QWEN4"
+
+      - name: Serve Mistral 5 Nano (NemoChonk 95B) with MTP, two at once
+        # Default dual-GPU profile (nemochonk-r9700-strix) with auto-discovered MTP sidecar
+        # and 2-slot concurrent batching on top.
+        if: needs.plan.outputs.nemochonk != 'false'
+        shell: bash .github/ci/box_step.sh {0}
+        env:
+          SERVE_SMOKE_PROFILE: nemochonk-r9700-strix
+        run: |
+          .github/ci/serve_smoke.sh nemochonk-nano-95b 2 "$RUNNER_TEMP/serve-build/luce_server" \
+            "$LUCE_TEST_MODEL_NEMOCHONK" --max-concurrency 2
 
       - name: Serve DeepSeek V4.1 Flash (1214) with DSpark
         # The model card's default profile on the Lucebox (ds41-halo).
@@ -902,12 +999,44 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 45
     env:
-      SCCACHE_GHA_ENABLED: "true"
+      CCACHE_MAXSIZE: 1.5G
+      CCACHE_COMPRESS: "1"
+      CCACHE_NOHASHDIR: "true"
+      CCACHE_DEPEND: "1"
+      CCACHE_COMPILERCHECK: content
+      CCACHE_SLOPPINESS: time_macros,include_file_mtime
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
 
-      - name: Set up sccache
-        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - name: Install ccache 4.14.3
+        # ccache 4.14.3 adds automatic depend mode for nvcc on Windows and avoids
+        # sccache's nvcc decomposition overhead and daemon crashes on heavy CUDA TUs.
+        shell: pwsh
+        run: |
+          $binDir = "$env:RUNNER_TEMP\ccache-bin"
+          $cacheDir = "$env:RUNNER_TEMP\ccache-win-cuda"
+          New-Item -ItemType Directory -Force -Path $binDir, $cacheDir | Out-Null
+          "CCACHE_DIR=$cacheDir" >> $env:GITHUB_ENV
+          "CCACHE_BASEDIR=$env:GITHUB_WORKSPACE" >> $env:GITHUB_ENV
+          $url = "https://github.com/ccache/ccache/releases/download/v4.14.3/ccache-4.14.3-windows-x86_64.zip"
+          $sha = "c845c3d65be81954c75659145a522a793a27586bf940c5dcfe18af33fa1a67dd"
+          $zip = "$env:RUNNER_TEMP\ccache.zip"
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          $actual = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLower()
+          if ($actual -ne $sha) { throw "ccache SHA256 mismatch: expected $sha, got $actual" }
+          Expand-Archive -Path $zip -DestinationPath "$env:RUNNER_TEMP\ccache-extract" -Force
+          Copy-Item "$env:RUNNER_TEMP\ccache-extract\ccache-4.14.3-windows-x86_64\ccache.exe" "$binDir\ccache.exe"
+          $binDir >> $env:GITHUB_PATH
+          & "$binDir\ccache.exe" --version
+
+      - name: Restore ccache
+        id: restore-ccache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}\ccache-win-cuda
+          key: ccache-windows-cuda128-sm75-${{ github.sha }}
+          restore-keys: |
+            ccache-windows-cuda128-sm75-
 
       - name: Set up MSVC Developer Command Prompt
         uses: ilammy/msvc-dev-cmd@a102174a2b586eec2ea151a69e6fd14404a8ce7c # v1.13.0
@@ -933,23 +1062,27 @@ jobs:
         working-directory: server
         shell: cmd
         run: |
+          ccache -z
           set "CODECS_CACHE=%RUNNER_TEMP:\=/%/image-codecs-cache"
           cmake -B build -G Ninja ^
             -DCMAKE_BUILD_TYPE=Release ^
-            -DCMAKE_CUDA_ARCHITECTURES="75" ^
+            -DCMAKE_CUDA_ARCHITECTURES="75-real" ^
             -DLUCE_ENABLE_BSA=OFF ^
             -DLUCE_FA_ALL_QUANTS=OFF ^
             -DGGML_CCACHE=OFF ^
             -DLUCE_IMAGE_CODECS_CACHE_DIR="%CODECS_CACHE%" ^
-            -DCMAKE_C_COMPILER_LAUNCHER=sccache ^
-            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache ^
-            -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache ^
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache ^
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache ^
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache ^
             -DCMAKE_CUDA_COMPILER="%CUDA_PATH%\bin\nvcc.exe"
 
       - name: Build Windows targets
         working-directory: server
         shell: cmd
-        run: cmake --build build --target luce_common luce_server backend_ipc_daemon test_platform_compat -j 4
+        run: |
+          cmake --build build --target luce_common luce_server backend_ipc_daemon test_platform_compat -j 4
+          if errorlevel 1 exit /b %errorlevel%
+          ccache -s
 
       - name: Run Windows platform smoke test
         working-directory: server
@@ -976,6 +1109,13 @@ jobs:
             Write-Host "Built: $($binary.FullName)"
           }
 
+      - name: Save ccache (main only)
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.restore-ccache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}\ccache-win-cuda
+          key: ccache-windows-cuda128-sm75-${{ github.sha }}
+
   build-windows-hip:
     # The Windows build above compiles CUDA only. This one compiles the HIP backend
     # with AMD's ROCm SDK for Windows (pip wheels), where clang resolves some calls
@@ -989,13 +1129,41 @@ jobs:
     env:
       ROCM_VERSION: 10.0.0
       HIP_ARCH: gfx1201
-      SCCACHE_GHA_ENABLED: "true"
-      SCCACHE_CACHE_MULTIARCH: "1"
+      CCACHE_MAXSIZE: 1.5G
+      CCACHE_COMPRESS: "1"
+      CCACHE_NOHASHDIR: "true"
+      CCACHE_COMPILERCHECK: content
+      CCACHE_SLOPPINESS: time_macros,include_file_mtime
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
 
-      - name: Set up sccache
-        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - name: Install ccache 4.14.3
+        shell: pwsh
+        run: |
+          $binDir = "$env:RUNNER_TEMP\ccache-bin"
+          $cacheDir = "$env:RUNNER_TEMP\ccache-win-hip"
+          New-Item -ItemType Directory -Force -Path $binDir, $cacheDir | Out-Null
+          "CCACHE_DIR=$cacheDir" >> $env:GITHUB_ENV
+          "CCACHE_BASEDIR=$env:GITHUB_WORKSPACE" >> $env:GITHUB_ENV
+          $url = "https://github.com/ccache/ccache/releases/download/v4.14.3/ccache-4.14.3-windows-x86_64.zip"
+          $sha = "c845c3d65be81954c75659145a522a793a27586bf940c5dcfe18af33fa1a67dd"
+          $zip = "$env:RUNNER_TEMP\ccache.zip"
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          $actual = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLower()
+          if ($actual -ne $sha) { throw "ccache SHA256 mismatch: expected $sha, got $actual" }
+          Expand-Archive -Path $zip -DestinationPath "$env:RUNNER_TEMP\ccache-extract" -Force
+          Copy-Item "$env:RUNNER_TEMP\ccache-extract\ccache-4.14.3-windows-x86_64\ccache.exe" "$binDir\ccache.exe"
+          $binDir >> $env:GITHUB_PATH
+          & "$binDir\ccache.exe" --version
+
+      - name: Restore ccache
+        id: restore-ccache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}\ccache-win-hip
+          key: ccache-windows-hip10-gfx1201-${{ github.sha }}
+          restore-keys: |
+            ccache-windows-hip10-gfx1201-
 
       - name: Set up MSVC Developer Command Prompt
         # clang targets the MSVC ABI and needs its headers, libraries and linker.
@@ -1057,6 +1225,7 @@ jobs:
         # the build skips it and downloads the pinned copy it uses everywhere else.
         shell: pwsh
         run: |
+          ccache -z
           $clang = "$env:LLVM_BIN\clang.exe" -replace '\\', '/'
           $clangxx = "$env:LLVM_BIN\clang++.exe" -replace '\\', '/'
           $codecsCache = "$env:RUNNER_TEMP/image-codecs-cache" -replace '\\', '/'
@@ -1068,9 +1237,9 @@ jobs:
             -DLUCE_FA_ALL_QUANTS=OFF `
             -DGGML_CCACHE=OFF `
             -DLUCE_IMAGE_CODECS_CACHE_DIR="$codecsCache" `
-            -DCMAKE_C_COMPILER_LAUNCHER=sccache `
-            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache `
-            -DCMAKE_HIP_COMPILER_LAUNCHER=sccache `
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache `
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache `
+            -DCMAKE_HIP_COMPILER_LAUNCHER=ccache `
             -DCMAKE_C_COMPILER="$clang" `
             -DCMAKE_CXX_COMPILER="$clangxx" `
             -DCMAKE_HIP_COMPILER="$clangxx" `
@@ -1079,7 +1248,10 @@ jobs:
 
       - name: Build Windows HIP targets
         shell: pwsh
-        run: cmake --build build --target luce_server backend_ipc_daemon pflash_daemon -j 4
+        run: |
+          cmake --build build --target luce_server backend_ipc_daemon pflash_daemon -j 4
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ccache -s
 
       - name: Verify build outputs
         shell: pwsh
@@ -1092,3 +1264,44 @@ jobs:
             }
             Write-Host "Built: $($binary.FullName) ($([math]::Round($binary.Length / 1MB, 1)) MB)"
           }
+
+      - name: Save ccache (main only)
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.restore-ccache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}\ccache-win-hip
+          key: ccache-windows-hip10-gfx1201-${{ github.sha }}
+
+  prune-caches:
+    name: Prune superseded ccache entries (main only)
+    # Runs after hosted build jobs complete so `actions: write` stays isolated
+    # from build steps and pruning only deletes entries whose replacement cache
+    # is already committed on refs/heads/main.
+    needs: [build, build-windows, build-windows-hip]
+    if: ${{ always() && !cancelled() && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          sparse-checkout: |
+            .github/ci/prune_gha_caches.py
+          sparse-checkout-cone-mode: false
+
+      - name: Prune superseded hosted ccache entries
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for prefix in \
+            "ccache-linux-cuda128-sm86-" \
+            "ccache-windows-cuda128-sm75-" \
+            "ccache-windows-hip10-gfx1201-"; do
+            python3 .github/ci/prune_gha_caches.py \
+              --prefix "$prefix" \
+              --ref "refs/heads/main" \
+              --keep-key "${prefix}${{ github.sha }}" \
+              --keep-extra 1
+          done

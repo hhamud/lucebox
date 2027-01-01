@@ -1,6 +1,8 @@
 // Hybrid cache + snapshots for NemoChonk.
 #include "nemochonk_cache.h"
+#include "common/anticone_vocab.h"
 
+#include "common/parallel_upload.h"
 #include "common/pinned_transfer.h"
 #include "ggml-backend.h"
 #include "ggml-alloc.h"
@@ -64,8 +66,15 @@ size_t snapshot_tensor_count(const NemochonkCache & cache) {
         if (il < (int) cache.k.size() && cache.k[il]) n += 3;
         else if (il < (int) cache.state.size() && cache.state[il]) n += 2;
     }
-    if (cache.mtp_k) n += 4;
+    if (cache.model_has_mtp || cache.mtp_k) n += 4;
     return n;
+}
+
+const ggml_tensor * first_non_null(const std::vector<ggml_tensor *> & tensors, int n_layer) {
+    for (int il = 0; il < n_layer && il < (int) tensors.size(); ++il) {
+        if (tensors[il]) return tensors[il];
+    }
+    return nullptr;
 }
 
 // Declares the disk-layout-invariant compact tensor set inside `ctx`.
@@ -83,8 +92,9 @@ bool declare_snapshot_tensors(ggml_context * ctx,
         (int) cache.conv.size() != n_layer) {
         return false;
     }
-    const bool cache_has_mtp = cache.mtp_k != nullptr;
-    if (cache_has_mtp && (!cache.mtp_v || !cache.mtp_indexer_k)) return false;
+    const bool live_has_mtp = cache.mtp_k != nullptr;
+    const bool decl_has_mtp = cache.model_has_mtp || live_has_mtp;
+    if (live_has_mtp && (!cache.mtp_v || !cache.mtp_indexer_k)) return false;
 
     out.k.assign(n_layer, nullptr);
     out.v.assign(n_layer, nullptr);
@@ -133,16 +143,20 @@ bool declare_snapshot_tensors(ggml_context * ctx,
         }
     }
 
-    if (cache_has_mtp) {
-        const int64_t mtp_alloc = std::max<int64_t>(1, mtp_rows);
-        out.mtp_k_snap = ggml_new_tensor_3d(ctx, cache.mtp_k->type,
-                                            cache.mtp_k->ne[0], mtp_alloc, cache.mtp_k->ne[2]);
-        out.mtp_v_snap = ggml_new_tensor_3d(ctx, cache.mtp_v->type,
-                                            cache.mtp_v->ne[0], mtp_alloc, cache.mtp_v->ne[2]);
-        out.mtp_idx_snap = ggml_new_tensor_2d(ctx, cache.mtp_indexer_k->type,
-                                              cache.mtp_indexer_k->ne[0], mtp_alloc);
-        out.pending_h_snap = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1,
-                                                std::max<int64_t>(1, (int64_t) pending_h_elems));
+    if (decl_has_mtp) {
+        const ggml_tensor * mtp_k_ref = live_has_mtp ? cache.mtp_k : first_non_null(cache.k, cache.n_layer);
+        const ggml_tensor * mtp_v_ref = live_has_mtp ? cache.mtp_v : first_non_null(cache.v, cache.n_layer);
+        const ggml_tensor * mtp_idx_ref = live_has_mtp ? cache.mtp_indexer_k : first_non_null(cache.indexer_k, cache.n_layer);
+        if (!mtp_k_ref || !mtp_v_ref || !mtp_idx_ref) return false;
+        const int64_t mtp_alloc = std::max<int64_t>(1, live_has_mtp ? mtp_rows : 0);
+        const int64_t pending_alloc = std::max<int64_t>(1, (int64_t) (live_has_mtp ? pending_h_elems : 0));
+        out.mtp_k_snap = ggml_new_tensor_3d(ctx, mtp_k_ref->type,
+                                            mtp_k_ref->ne[0], mtp_alloc, mtp_k_ref->ne[2]);
+        out.mtp_v_snap = ggml_new_tensor_3d(ctx, mtp_v_ref->type,
+                                            mtp_v_ref->ne[0], mtp_alloc, mtp_v_ref->ne[2]);
+        out.mtp_idx_snap = ggml_new_tensor_2d(ctx, mtp_idx_ref->type,
+                                              mtp_idx_ref->ne[0], mtp_alloc);
+        out.pending_h_snap = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, pending_alloc);
         if (!out.mtp_k_snap || !out.mtp_v_snap || !out.mtp_idx_snap || !out.pending_h_snap) {
             return false;
         }
@@ -164,8 +178,16 @@ bool declare_snapshot_tensors(ggml_context * ctx,
 bool validate_state_matches_cache(const NemochonkCache & cache,
                                   const NemochonkSnapshot & snap,
                                   const char ** why) {
+    if (!cache.ctx || !cache.buf || cache.n_layer <= 0 ||
+        cache.k.size() != (size_t) cache.n_layer ||
+        cache.v.size() != (size_t) cache.n_layer ||
+        cache.indexer_k.size() != (size_t) cache.n_layer ||
+        cache.state.size() != (size_t) cache.n_layer ||
+        cache.conv.size() != (size_t) cache.n_layer) {
+        if (why) *why = "invalid cache";
+        return false;
+    }
     const int n_layer = cache.n_layer;
-    if (n_layer <= 0) { if (why) *why = "invalid cache"; return false; }
     if (!snap.ctx || !snap.buf) { if (why) *why = "missing context or buffer"; return false; }
     if ((int) snap.state.size() != n_layer || (int) snap.conv.size() != n_layer) {
         if (why) *why = "state layer vector size";
@@ -332,8 +354,183 @@ void copy_full_h2d(const ggml_tensor * src,
 
 }  // namespace
 
+bool create_nemochonk_slot_states(ggml_backend_t backend, const NemoChonkWeights & w,
+                                  int n_slots, NemochonkSlotStates & out) {
+    free_nemochonk_slot_states(out);
+    if (!backend || n_slots <= 0 || w.n_layer <= 0 ||
+        (int) w.layers.size() != w.n_layer ||
+        w.ssm_d_state <= 0 || w.ssm_n_group <= 0) {
+        return false;
+    }
+    int count_recr = 0;
+    for (const NemoChonkLayer & L : w.layers) {
+        if (L.attn_kind != NemoChonkAttnKind::Attn) ++count_recr;
+    }
+    if (count_recr == 0) return false;
+
+    ggml_init_params ip{};
+    ip.mem_size = ggml_tensor_overhead() * ((size_t) count_recr + 4) + 1024;
+    ip.no_alloc = true;
+    out.ctx = ggml_init(ip);
+    if (!out.ctx) return false;
+
+    out.state.assign(w.n_layer, nullptr);
+    for (int il = 0; il < w.n_layer; ++il) {
+        if (w.layers[il].attn_kind == NemoChonkAttnKind::Attn) continue;
+        out.state[il] = ggml_new_tensor_4d(out.ctx, GGML_TYPE_F32,
+                                           w.ssm_d_state, w.ssm_d_state,
+                                           w.ssm_n_group, n_slots);
+        if (!out.state[il]) {
+            free_nemochonk_slot_states(out);
+            return false;
+        }
+        char name[64];
+        std::snprintf(name, sizeof(name), "slot_state_%03d", il);
+        ggml_set_name(out.state[il], name);
+    }
+
+    out.buf = alloc_ctx_tensors_with_kfd_retry(out.ctx, backend);
+    if (!out.buf) {
+        free_nemochonk_slot_states(out);
+        return false;
+    }
+    ggml_backend_buffer_clear(out.buf, 0);
+    out.n_slots = n_slots;
+    return true;
+}
+
+void free_nemochonk_slot_states(NemochonkSlotStates & s) {
+    if (s.buf) { ggml_backend_buffer_free(s.buf); s.buf = nullptr; }
+    if (s.ctx) { ggml_free(s.ctx); s.ctx = nullptr; }
+    s.state.clear();
+    s.n_slots = 0;
+}
+
+int nemochonk_affordable_mtp_slots(int n_slots,
+                                   bool mtp_enabled,
+                                   size_t mtp_extra_bytes_one,
+                                   bool vram_known,
+                                   int64_t avail_for_mtp_bytes,
+                                   int64_t spare_after_all_experts_bytes) {
+    if (!mtp_enabled || n_slots <= 0) return 0;
+    const int base_cap = std::min(n_slots, kNemochonkMaxBatchedVerifySlots);
+    if (!vram_known || mtp_extra_bytes_one == 0) {
+        return base_cap;
+    }
+    if (avail_for_mtp_bytes <= 0) {
+        return 0;
+    }
+    const int64_t affordable = avail_for_mtp_bytes / (int64_t) mtp_extra_bytes_one;
+    int slots = (int) std::min<int64_t>(affordable, base_cap);
+    if (slots == base_cap && n_slots > base_cap) {
+        const int64_t spare_after_base =
+            spare_after_all_experts_bytes - (int64_t) base_cap * (int64_t) mtp_extra_bytes_one;
+        if (spare_after_base > 0) {
+            const int64_t extra = spare_after_base / (int64_t) mtp_extra_bytes_one;
+            slots = (int) std::min<int64_t>((int64_t) base_cap + extra, n_slots);
+        }
+    }
+    return slots;
+}
+
+int nemochonk_mtp_depth_env() {
+    const char * v = std::getenv("NEMOCHONK_MTP_DEPTH");
+    if (!v || !v[0]) return -1;
+    return std::max(0, std::min(std::atoi(v), NEMOCHONK_MTP_MAX_DEPTH));
+}
+
+bool nemochonk_gdn_verify_rollback_supported(ggml_backend_t backend, int ssm_d_state) {
+    return backend && ggml_backend_is_cuda(backend) &&
+           ggml_backend_cuda_gdn_chain_uses_grouped_cols(
+               ggml_backend_cuda_get_device_id(backend), ssm_d_state);
+}
+
+void nemochonk_add_sched_buffer_bytes(ggml_backend_sched_t sched,
+                                      ggml_backend_t target_backend,
+                                      ggml_backend_t expert_backend,
+                                      size_t & target_bytes,
+                                      size_t & expert_bytes) {
+    if (!sched) return;
+    const int n = ggml_backend_sched_get_n_backends(sched);
+    for (int i = 0; i < n; ++i) {
+        ggml_backend_t b = ggml_backend_sched_get_backend(sched, i);
+        if (b && b == target_backend) {
+            target_bytes += ggml_backend_sched_get_buffer_size(sched, b);
+        } else if (b && b == expert_backend) {
+            expert_bytes += ggml_backend_sched_get_buffer_size(sched, b);
+        }
+    }
+}
+
+void nemochonk_add_batched_workspace_bytes(const NemochonkBatchedWorkspace & ws,
+                                           ggml_backend_t target_backend,
+                                           ggml_backend_t expert_backend,
+                                           size_t & target_bytes,
+                                           size_t & expert_bytes) {
+    if (ws.gallocr) {
+        target_bytes += ggml_gallocr_get_buffer_size((ggml_gallocr_t) ws.gallocr, 0);
+    }
+    nemochonk_add_sched_buffer_bytes(ws.sched, target_backend, expert_backend,
+                                     target_bytes, expert_bytes);
+}
+
+void nemochonk_add_cache_graph_bytes(const NemochonkCache & c,
+                                     ggml_backend_t target_backend,
+                                     ggml_backend_t expert_backend,
+                                     size_t & target_bytes,
+                                     size_t & expert_bytes) {
+    for (const NemochonkCache::StableCtx & e : c.stable_ctxs) {
+        if (e.gallocr) {
+            target_bytes += ggml_gallocr_get_buffer_size((ggml_gallocr_t) e.gallocr, 0);
+        }
+        nemochonk_add_sched_buffer_bytes(e.sched, target_backend, expert_backend,
+                                         target_bytes, expert_bytes);
+    }
+}
+
+void free_nemochonk_batched_workspace(NemochonkBatchedWorkspace & ws,
+                                      ggml_backend_t target_backend,
+                                      ggml_backend_t expert_backend) {
+    if (target_backend) ggml_backend_synchronize(target_backend);
+    if (expert_backend) ggml_backend_synchronize(expert_backend);
+    if (ws.ctx) {
+        const void * base = ggml_get_mem_buffer(ws.ctx);
+        const size_t size = ggml_get_mem_size(ws.ctx);
+        if (base && size > 0) {
+            if (target_backend) {
+                ggml_backend_cuda_graph_invalidate_range(target_backend, base, size);
+            }
+            if (expert_backend) {
+                ggml_backend_cuda_graph_invalidate_range(expert_backend, base, size);
+            }
+        }
+    }
+    if (ws.sched) {
+        ggml_backend_sched_free(ws.sched);
+        ws.sched = nullptr;
+    }
+    if (ws.split_cpu) {
+        ggml_backend_free(ws.split_cpu);
+        ws.split_cpu = nullptr;
+    }
+    if (ws.gallocr) {
+        ggml_gallocr_free((ggml_gallocr_t) ws.gallocr);
+        ws.gallocr = nullptr;
+    }
+    if (ws.ctx) {
+        ggml_free(ws.ctx);
+        ws.ctx = nullptr;
+    }
+    ws.io_stage.release();
+    ws.io_stage_expert.release();
+    ws = NemochonkBatchedWorkspace{};
+}
+
 bool create_nemochonk_cache(ggml_backend_t backend, const NemoChonkWeights & w,
-                            int max_ctx, NemochonkCache & out) {
+                            int max_ctx, NemochonkCache & out,
+                            bool with_mtp,
+                            const NemochonkSlotStates * slot_states,
+                            int state_slot) {
     // The graph and cache layout are fixed to head_dim 256 / indexer 128;
     // reject other variants before allocating mismatched tensors.
     if (w.n_embd_head_k != 256 || w.n_embd_head_v != 256 || w.indexer_head_size != 128) {
@@ -343,6 +540,15 @@ bool create_nemochonk_cache(ggml_backend_t backend, const NemoChonkWeights & w,
                      w.n_embd_head_k, w.n_embd_head_v, w.indexer_head_size);
         return false;
     }
+    if (slot_states != nullptr) {
+        if (state_slot < 0 || state_slot >= slot_states->n_slots ||
+            (int) slot_states->state.size() != w.n_layer) {
+            std::fprintf(stderr,
+                         "[nemochonk] cache: invalid slot_states binding (slot=%d n_slots=%d layers=%zu/%d)\n",
+                         state_slot, slot_states->n_slots, slot_states->state.size(), w.n_layer);
+            return false;
+        }
+    }
     if (max_ctx <= 0) max_ctx = 8192;
     const int pad = ((max_ctx + 255) / 256) * 256;
     const int n_layer = w.n_layer;
@@ -351,8 +557,9 @@ bool create_nemochonk_cache(ggml_backend_t backend, const NemoChonkWeights & w,
         if (L.attn_kind == NemoChonkAttnKind::Attn) ++count_attn;
         else ++count_recr;
     }
+    const bool alloc_mtp = with_mtp && w.mtp.present;
     const size_t n_tensors = (size_t) count_attn * 3 + (size_t) count_recr * 2 +
-                             (w.mtp.present ? 4 + (size_t) count_recr * (1 + 1 + NEMOCHONK_MTP_MAX_VERIFY) : 0);
+                             (alloc_mtp ? 4 + (size_t) count_recr * (1 + 1 + NEMOCHONK_MTP_MAX_VERIFY) : 0);
     ggml_init_params ip{};
     ip.mem_size = ggml_tensor_overhead() * (n_tensors + 8) + 4096;
     ip.no_alloc = true;
@@ -372,6 +579,7 @@ bool create_nemochonk_cache(ggml_backend_t backend, const NemoChonkWeights & w,
     const int64_t ssm_v = w.ssm_d_inner / w.ssm_n_group;  // 64 per head
     const int64_t channels = ssm_h * (ssm_d + w.ssm_householder * (ssm_d + ssm_v));
     const int64_t conv_cols = w.ssm_d_conv - 1;  // 3
+    const bool use_slot_states = slot_states != nullptr;
 
     for (int il = 0; il < n_layer; ++il) {
         const NemoChonkLayer & L = w.layers[il];
@@ -387,7 +595,21 @@ bool create_nemochonk_cache(ggml_backend_t backend, const NemoChonkWeights & w,
             std::snprintf(name, sizeof(name), "cache_idx_%03d", il);
             ggml_set_name(out.indexer_k[il], name);
         } else {
-            out.state[il] = ggml_new_tensor_3d(out.ctx, GGML_TYPE_F32, ssm_d, ssm_d, ssm_h);
+            if (use_slot_states) {
+                ggml_tensor * stacked = slot_states->state[il];
+                if (!stacked || stacked->type != GGML_TYPE_F32 ||
+                    stacked->ne[0] != ssm_d || stacked->ne[1] != ssm_d ||
+                    stacked->ne[2] != ssm_h || stacked->ne[3] != slot_states->n_slots) {
+                    free_nemochonk_cache(out);
+                    return false;
+                }
+                out.state[il] = ggml_view_3d(out.ctx, stacked,
+                                             ssm_d, ssm_d, ssm_h,
+                                             stacked->nb[1], stacked->nb[2],
+                                             (size_t) state_slot * stacked->nb[3]);
+            } else {
+                out.state[il] = ggml_new_tensor_3d(out.ctx, GGML_TYPE_F32, ssm_d, ssm_d, ssm_h);
+            }
             out.conv[il] = ggml_new_tensor_2d(out.ctx, GGML_TYPE_F32, conv_cols, channels);
             char name[64];
             std::snprintf(name, sizeof(name), "cache_state_%03d", il);
@@ -404,7 +626,8 @@ bool create_nemochonk_cache(ggml_backend_t backend, const NemoChonkWeights & w,
     out.mtp_max_ctx_pad = 0;
     out.mtp_cur_pos = 0;
     out.last_tok = -1;
-    if (w.mtp.present) {
+    out.verify_rollback_ok = false;
+    if (alloc_mtp) {
         const int cap = std::min(pad, (NEMOCHONK_MTP_CACHE_TOKENS / 256) * 256);
         if (cap > 0) {
             out.mtp_max_ctx = cap;
@@ -416,9 +639,7 @@ bool create_nemochonk_cache(ggml_backend_t backend, const NemoChonkWeights & w,
             ggml_set_name(out.mtp_v, "mtp_cache_v");
             ggml_set_name(out.mtp_indexer_k, "mtp_cache_idx");
         }
-        if (ggml_backend_is_cuda(backend) &&
-            ggml_backend_cuda_gdn_chain_uses_grouped_cols(
-                ggml_backend_cuda_get_device_id(backend), w.ssm_d_state)) {
+        if (nemochonk_gdn_verify_rollback_supported(backend, w.ssm_d_state)) {
             out.verify_rollback_ok = true;
             out.spec_slot0 = ggml_new_tensor_1d(out.ctx, GGML_TYPE_I32, 1);
             ggml_set_name(out.spec_slot0, "spec_slot0");
@@ -451,12 +672,19 @@ bool create_nemochonk_cache(ggml_backend_t backend, const NemoChonkWeights & w,
         }
     }
 
-    out.buf = ggml_backend_alloc_ctx_tensors(out.ctx, backend);
+    out.buf = alloc_ctx_tensors_with_kfd_retry(out.ctx, backend);
     if (!out.buf) {
         free_nemochonk_cache(out);
         return false;
     }
     ggml_backend_buffer_clear(out.buf, 0);
+    if (use_slot_states) {
+        for (int il = 0; il < n_layer; ++il) {
+            if (out.state[il]) {
+                ggml_backend_tensor_memset(out.state[il], 0, 0, ggml_nbytes(out.state[il]));
+            }
+        }
+    }
     if (out.spec_slot0) {
         const int32_t slab = 0;
         ggml_backend_tensor_set(out.spec_slot0, &slab, 0, sizeof slab);
@@ -470,8 +698,10 @@ bool create_nemochonk_cache(ggml_backend_t backend, const NemoChonkWeights & w,
     out.n_layer = n_layer;
     out.n_attn = count_attn;
     out.n_recr = count_recr;
-    out.n_vocab = w.n_vocab;
     out.n_embd = w.n_embd;
+    out.n_vocab = w.n_vocab;
+    out.model_has_mtp = w.mtp.present;
+    out.slot_states = use_slot_states ? slot_states : nullptr;
     return true;
 }
 
@@ -516,6 +746,21 @@ void free_nemochonk_cache(NemochonkCache & c, ggml_backend_t expert_backend) {
     c.io_stage_kv.release();
     c.io_stage_expert.release();
     if (c.split_cpu) { ggml_backend_free(c.split_cpu); c.split_cpu = nullptr; }
+    if (c.draft_short_buf) { ggml_backend_buffer_free(c.draft_short_buf); c.draft_short_buf = nullptr; }
+    if (c.draft_short_ctx) { ggml_free(c.draft_short_ctx); c.draft_short_ctx = nullptr; }
+    c.draft_short_w = nullptr;
+    c.draft_short_map = nullptr;
+    c.draft_short_orig.clear();
+    c.draft_short_l2g.clear();
+    c.draft_short_g2l.clear();
+    c.draft_short_dirty.clear();
+    c.draft_short_dirty_mark.clear();
+    c.draft_short_ring_head = 0;
+    c.draft_short_init_attempted = false;
+    c.draft_short_base_ready = false;
+    c.draft_short_active = false;
+    c.draft_short_obs = 0;
+    c.draft_short_miss_ema = 0.0;
     if (c.buf) { ggml_backend_buffer_free(c.buf); c.buf = nullptr; }
     if (c.ctx) { ggml_free(c.ctx); c.ctx = nullptr; }
     c.k.clear(); c.v.clear(); c.indexer_k.clear();
@@ -528,7 +773,366 @@ void free_nemochonk_cache(NemochonkCache & c, ggml_backend_t expert_backend) {
     c.spec_log.clear(); c.spec_conv.clear(); c.spec_conv_rows.clear();
     c.verify_rollback_ok = false;
     c.backend = nullptr;
+    c.n_layer = 0;
+    c.n_attn = 0;
+    c.n_recr = 0;
+    c.n_vocab = 0;
+    c.max_ctx = 0;
+    c.max_ctx_pad = 0;
     c.cur_pos = 0;
+    c.n_embd = 0;
+    c.model_has_mtp = false;
+    c.slot_states = nullptr;
+}
+
+namespace {
+
+bool copy_draft_rows_async(ggml_backend_t backend,
+                           ggml_tensor * src_table, int64_t src_row,
+                           ggml_tensor * dst_table, int64_t dst_row,
+                           int64_t n_rows) {
+    if (!backend || !src_table || !dst_table || n_rows <= 0) return false;
+    // Stack-backed zero-heap metadata context for two transient views.
+    alignas(16) char mem[4096];
+    ggml_init_params ip{sizeof(mem), mem, /*no_alloc=*/true};
+    ggml_context * vctx = ggml_init(ip);
+    if (!vctx) return false;
+    ggml_tensor * sv = ggml_view_2d(vctx, src_table, src_table->ne[0], n_rows,
+                                    src_table->nb[1], (size_t) src_row * src_table->nb[1]);
+    ggml_tensor * dv = ggml_view_2d(vctx, dst_table, dst_table->ne[0], n_rows,
+                                    dst_table->nb[1], (size_t) dst_row * dst_table->nb[1]);
+    if (!sv || !dv ||
+        ggml_backend_view_init(sv) != GGML_STATUS_SUCCESS ||
+        ggml_backend_view_init(dv) != GGML_STATUS_SUCCESS) {
+        ggml_free(vctx);
+        return false;
+    }
+    ggml_backend_tensor_copy_async(backend, backend, sv, dv);
+    ggml_free(vctx);
+    return true;
+}
+
+bool copy_shortlist_rows_batch(ggml_backend_t backend,
+                               ggml_tensor * src_table,
+                               ggml_tensor * dst_table,
+                               const std::vector<std::pair<int32_t, int32_t>> & dst_src_pairs) {
+    if (!backend || !src_table || !dst_table) return false;
+    if (src_table->type != dst_table->type ||
+        src_table->ne[0] != dst_table->ne[0] ||
+        src_table->nb[1] != dst_table->nb[1] ||
+        !ggml_is_contiguous(src_table) ||
+        !ggml_is_contiguous(dst_table)) {
+        return false;
+    }
+    if (dst_src_pairs.empty()) return true;
+    for (const auto & p : dst_src_pairs) {
+        if (p.first < 0 || (int64_t) p.first >= dst_table->ne[1] ||
+            p.second < 0 || (int64_t) p.second >= src_table->ne[1]) {
+            return false;
+        }
+    }
+    const size_t row_bytes = (size_t) src_table->nb[1];
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    ggml_backend_dev_t src_dev = src_table->buffer
+        ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(src_table->buffer)) : nullptr;
+    ggml_backend_dev_t dst_dev = dst_table->buffer
+        ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(dst_table->buffer)) : nullptr;
+    if (ggml_backend_is_cuda(backend) && src_table->data && dst_table->data &&
+        dev && src_dev == dev && dst_dev == dev) {
+        const uint8_t * src_base = static_cast<const uint8_t *>(src_table->data);
+        uint8_t * dst_base = static_cast<uint8_t *>(dst_table->data);
+        std::vector<ggml_cuda_copy_desc> descs;
+        descs.reserve(dst_src_pairs.size());
+        for (const auto & p : dst_src_pairs) {
+            descs.push_back({
+                src_base + (size_t) p.second * row_bytes,
+                dst_base + (size_t) p.first * row_bytes,
+                row_bytes,
+            });
+        }
+        ggml_backend_cuda_copy_batch_async(backend, descs.data(), (int) descs.size());
+        return true;
+    }
+    for (const auto & p : dst_src_pairs) {
+        if (!copy_draft_rows_async(backend, src_table, (int64_t) p.second,
+                                   dst_table, (int64_t) p.first, 1)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Lazily allocate the optional request-local 32K Q4_0 Anti-Cone draft shortlist
+// (54 MiB for n_embd=3072: fits inside R9700's 64 MiB Infinity Cache and cuts
+// Strix Halo draft head traffic 8x) AFTER mandatory caches and warmup are
+// live, requiring >= 512 MiB of known free device VRAM headroom.
+void ensure_draft_shortlist_allocated(NemochonkCache & cache, const NemoChonkWeights & w) {
+    if (cache.draft_short_w != nullptr || cache.draft_short_init_attempted) return;
+    cache.draft_short_init_attempted = true;
+    if (!w.mtp.present || !cache.verify_rollback_ok ||
+        w.mtp.draft_output == nullptr ||
+        w.mtp.draft_output->type != GGML_TYPE_Q4_0 ||
+        w.mtp.draft_output->buffer == nullptr ||
+        w.n_vocab < 2 * kNemochonkDraftShortVocab ||
+        w.n_embd <= 0 || !cache.backend || !ggml_backend_is_cuda(cache.backend)) {
+        return;
+    }
+    ggml_backend_dev_t dev = ggml_backend_get_device(cache.backend);
+    ggml_backend_dev_t src_dev = ggml_backend_buft_get_device(
+        ggml_backend_buffer_get_type(w.mtp.draft_output->buffer));
+    if (!dev || !src_dev || dev != src_dev) return;
+
+    const size_t w_bytes = ggml_row_size(GGML_TYPE_Q4_0, w.n_embd) * (size_t) kNemochonkDraftShortVocab;
+    const size_t m_bytes = sizeof(int32_t) * (size_t) kNemochonkDraftShortVocab;
+    size_t free_b = 0, total_b = 0;
+    ggml_backend_dev_memory(dev, &free_b, &total_b);
+    if (free_b < w_bytes + m_bytes + (512ull << 20)) return;
+
+    ggml_init_params sip{};
+    sip.mem_size = ggml_tensor_overhead() * 8 + 4096;
+    sip.no_alloc = true;
+    cache.draft_short_ctx = ggml_init(sip);
+    if (!cache.draft_short_ctx) return;
+
+    cache.draft_short_w = ggml_new_tensor_2d(
+        cache.draft_short_ctx, GGML_TYPE_Q4_0, w.n_embd, kNemochonkDraftShortVocab);
+    cache.draft_short_map = ggml_new_tensor_2d(
+        cache.draft_short_ctx, GGML_TYPE_I32, 1, kNemochonkDraftShortVocab);
+    ggml_set_name(cache.draft_short_w, "mtp.draft_short_w");
+    ggml_set_name(cache.draft_short_map, "mtp.draft_short_map");
+    cache.draft_short_buf = ggml_backend_alloc_ctx_tensors(cache.draft_short_ctx, cache.backend);
+    if (!cache.draft_short_buf) {
+        ggml_free(cache.draft_short_ctx);
+        cache.draft_short_ctx = nullptr;
+        cache.draft_short_w = nullptr;
+        cache.draft_short_map = nullptr;
+        return;
+    }
+    // Derive canonical hot vocabulary directly from frozen draft_output Anti-Cone
+    // geometry (works identically on Tekken, BPE, SentencePiece, and any language).
+    std::vector<int32_t> req_ids;
+    if (w.eos_id >= 0 && w.eos_id < w.n_vocab) req_ids.push_back(w.eos_id);
+    if (w.eos_chat_id >= 0 && w.eos_chat_id < w.n_vocab) req_ids.push_back(w.eos_chat_id);
+    cache.draft_short_orig = anticone_rank_vocab(
+        cache.backend, w.mtp.draft_output, w.n_vocab, kNemochonkDraftShortVocab, req_ids);
+    if ((int) cache.draft_short_orig.size() != kNemochonkDraftShortVocab) {
+        cache.draft_short_orig.resize((size_t) kNemochonkDraftShortVocab);
+        for (int i = 0; i < kNemochonkDraftShortVocab; ++i) cache.draft_short_orig[(size_t) i] = i;
+    }
+    cache.draft_short_l2g = cache.draft_short_orig;
+    cache.draft_short_g2l.assign((size_t) w.n_vocab, -1);
+    for (int i = 0; i < kNemochonkDraftShortVocab; ++i) {
+        const int32_t g = cache.draft_short_l2g[(size_t) i];
+        if (g >= 0 && g < w.n_vocab) cache.draft_short_g2l[(size_t) g] = i;
+    }
+    cache.draft_short_dirty.reserve((size_t) kNemochonkDraftShortRing);
+    cache.draft_short_dirty_mark.assign((size_t) kNemochonkDraftShortRing, 0);
+    cache.draft_short_ring_head = 0;
+    cache.draft_short_base_ready = false;
+    cache.draft_short_active = false;
+}
+
+bool admit_shortlist_token(NemochonkCache & cache, const NemoChonkWeights & w,
+                           int32_t tok, bool upload_map,
+                           std::vector<std::pair<int32_t, int32_t>> * deferred_copies = nullptr,
+                           std::vector<uint8_t> * protected_ring = nullptr) {
+    if (!cache.draft_short_w || !cache.draft_short_map || !w.mtp.draft_output) return false;
+    if (tok < 0 || tok >= (int32_t) cache.draft_short_g2l.size()) return false;
+    if (cache.draft_short_g2l[(size_t) tok] >= 0) return true;  // already resident
+
+    int pick = -1;
+    if (protected_ring && (int) protected_ring->size() == kNemochonkDraftShortRing) {
+        for (int tries = 0; tries < kNemochonkDraftShortRing; ++tries) {
+            const int r = (cache.draft_short_ring_head + tries) % kNemochonkDraftShortRing;
+            if (!(*protected_ring)[(size_t) r]) {
+                pick = r;
+                (*protected_ring)[(size_t) r] = 1;
+                cache.draft_short_ring_head = (r + 1) % kNemochonkDraftShortRing;
+                break;
+            }
+        }
+        if (pick < 0) return false;  // all ring slots reserved by selected prompt/stop tokens
+    } else {
+        pick = cache.draft_short_ring_head % kNemochonkDraftShortRing;
+        cache.draft_short_ring_head = (cache.draft_short_ring_head + 1) % kNemochonkDraftShortRing;
+    }
+    const int slot = kNemochonkDraftShortBase + pick;
+    if (deferred_copies) {
+        deferred_copies->push_back({slot, tok});
+    } else if (!copy_draft_rows_async(cache.backend, w.mtp.draft_output, (int64_t) tok,
+                                      cache.draft_short_w, (int64_t) slot, 1)) {
+        return false;
+    }
+    const int32_t old_tok = cache.draft_short_l2g[(size_t) slot];
+    if (old_tok >= 0 && old_tok < (int32_t) cache.draft_short_g2l.size()) {
+        cache.draft_short_g2l[(size_t) old_tok] = -1;
+    }
+    cache.draft_short_l2g[(size_t) slot] = tok;
+    cache.draft_short_g2l[(size_t) tok] = slot;
+    const size_t ring_idx = (size_t) (slot - kNemochonkDraftShortBase);
+    if (ring_idx < cache.draft_short_dirty_mark.size() && !cache.draft_short_dirty_mark[ring_idx]) {
+        cache.draft_short_dirty_mark[ring_idx] = 1;
+        cache.draft_short_dirty.push_back(slot);
+    }
+    if (upload_map) {
+        ggml_backend_tensor_set_async(cache.backend, cache.draft_short_map,
+                                      &cache.draft_short_l2g[(size_t) slot],
+                                      (size_t) slot * sizeof(int32_t), sizeof(int32_t));
+    }
+    return true;
+}
+
+}  // namespace
+
+void nemochonk_draft_shortlist_reset(NemochonkCache & cache,
+                                     const NemoChonkWeights & w,
+                                     const int32_t * prompt_tokens,
+                                     int n_prompt) {
+    ensure_draft_shortlist_allocated(cache, w);
+    if (!cache.draft_short_w || !cache.draft_short_map || !w.mtp.draft_output) {
+        cache.draft_short_active = false;
+        return;
+    }
+    if ((int) cache.draft_short_orig.size() != kNemochonkDraftShortVocab) {
+        cache.draft_short_orig.resize((size_t) kNemochonkDraftShortVocab);
+        for (int i = 0; i < kNemochonkDraftShortVocab; ++i) {
+            cache.draft_short_orig[(size_t) i] =
+                (i < (int) cache.draft_short_l2g.size()) ? cache.draft_short_l2g[(size_t) i] : i;
+        }
+    }
+    bool ring_map_dirty = false;
+    if (!cache.draft_short_base_ready) {
+        std::vector<std::pair<int32_t, int32_t>> init_pairs;
+        init_pairs.reserve((size_t) kNemochonkDraftShortVocab);
+        for (int i = 0; i < kNemochonkDraftShortVocab; ++i) {
+            init_pairs.push_back({i, cache.draft_short_orig[(size_t) i]});
+        }
+        if (!copy_shortlist_rows_batch(cache.backend, w.mtp.draft_output, cache.draft_short_w, init_pairs)) {
+            cache.draft_short_active = false;
+            return;
+        }
+        ggml_backend_tensor_set(cache.draft_short_map, cache.draft_short_l2g.data(),
+                                0, cache.draft_short_l2g.size() * sizeof(int32_t));
+        cache.draft_short_base_ready = true;
+    } else if (!cache.draft_short_dirty.empty()) {
+        // Restore every dynamic ring slot dirtied by a previous request back to
+        // its canonical Anti-Cone row so no prior tenant's vocabulary ever leaks.
+        // Two passes prevent clearing g2l[cur_tok] from clobbering a slot that
+        // was already restored in an earlier iteration when ring tokens wrap.
+        std::vector<std::pair<int32_t, int32_t>> restore_pairs;
+        restore_pairs.reserve(cache.draft_short_dirty.size());
+        for (int32_t slot : cache.draft_short_dirty) {
+            restore_pairs.push_back({slot, cache.draft_short_orig[(size_t) slot]});
+        }
+        if (!copy_shortlist_rows_batch(cache.backend, w.mtp.draft_output, cache.draft_short_w, restore_pairs)) {
+            cache.draft_short_active = false;
+            return;
+        }
+        for (int32_t slot : cache.draft_short_dirty) {
+            const int32_t cur_tok = cache.draft_short_l2g[(size_t) slot];
+            if (cur_tok >= 0 && cur_tok < (int32_t) cache.draft_short_g2l.size()) {
+                cache.draft_short_g2l[(size_t) cur_tok] = -1;
+            }
+        }
+        for (int32_t slot : cache.draft_short_dirty) {
+            const int32_t orig_tok = cache.draft_short_orig[(size_t) slot];
+            cache.draft_short_l2g[(size_t) slot] = orig_tok;
+            if (orig_tok >= 0 && orig_tok < (int32_t) cache.draft_short_g2l.size()) {
+                cache.draft_short_g2l[(size_t) orig_tok] = slot;
+            }
+            const size_t ring_idx = (size_t) (slot - kNemochonkDraftShortBase);
+            if (ring_idx < cache.draft_short_dirty_mark.size()) {
+                cache.draft_short_dirty_mark[ring_idx] = 0;
+            }
+        }
+        cache.draft_short_dirty.clear();
+        ring_map_dirty = true;
+    }
+    cache.draft_short_ring_head = 0;
+    cache.draft_short_obs = 0;
+    cache.draft_short_miss_ema = 0.0;
+    cache.draft_short_active = true;
+
+    // Warm model-declared stop tokens + most recent unique prompt tokens into the
+    // dynamic ring, protecting already-resident ring slots selected by this prompt
+    // so admitting an older token never evicts a newer prompt token.
+    constexpr int kMaxPromptWarm = kNemochonkDraftShortRing / 2;
+    std::vector<uint8_t> protected_ring((size_t) kNemochonkDraftShortRing, 0);
+    std::vector<uint8_t> queued((size_t) cache.draft_short_g2l.size(), 0);
+    std::vector<int32_t> to_admit;
+    to_admit.reserve((size_t) kMaxPromptWarm + 2);
+    auto consider_warm = [&](int32_t tok, bool count_budget, int & budget_used) {
+        if (tok < 0 || tok >= (int32_t) cache.draft_short_g2l.size()) return;
+        const int32_t cur = cache.draft_short_g2l[(size_t) tok];
+        if (cur >= 0) {
+            if (cur >= kNemochonkDraftShortBase) {
+                protected_ring[(size_t) (cur - kNemochonkDraftShortBase)] = 1;
+            }
+            return;
+        }
+        if (queued[(size_t) tok]) return;
+        if (count_budget && budget_used >= kMaxPromptWarm) return;
+        queued[(size_t) tok] = 1;
+        to_admit.push_back(tok);
+        if (count_budget) ++budget_used;
+    };
+    int budget_used = 0;
+    consider_warm(w.eos_id, false, budget_used);
+    consider_warm(w.eos_chat_id, false, budget_used);
+    if (prompt_tokens && n_prompt > 0) {
+        for (int i = n_prompt - 1; i >= 0 && budget_used < kMaxPromptWarm; --i) {
+            consider_warm(prompt_tokens[i], true, budget_used);
+        }
+    }
+    std::vector<std::pair<int32_t, int32_t>> warm_pairs;
+    for (int32_t tok : to_admit) {
+        if (cache.draft_short_g2l[(size_t) tok] < 0) {
+            if (admit_shortlist_token(cache, w, tok, /*upload_map=*/false, &warm_pairs, &protected_ring)) {
+                ring_map_dirty = true;
+            }
+        }
+    }
+    if (!warm_pairs.empty()) {
+        if (!copy_shortlist_rows_batch(cache.backend, w.mtp.draft_output, cache.draft_short_w, warm_pairs)) {
+            cache.draft_short_active = false;
+            return;
+        }
+    }
+    if (ring_map_dirty) {
+        ggml_backend_tensor_set(cache.draft_short_map,
+                                cache.draft_short_l2g.data() + kNemochonkDraftShortBase,
+                                (size_t) kNemochonkDraftShortBase * sizeof(int32_t),
+                                (size_t) kNemochonkDraftShortRing * sizeof(int32_t));
+    }
+}
+
+void nemochonk_draft_shortlist_observe(NemochonkCache & cache,
+                                       const NemoChonkWeights & w,
+                                       const int32_t * emitted_tokens,
+                                       int n_emitted) {
+    if (!cache.draft_short_active || !cache.draft_short_w || !emitted_tokens || n_emitted <= 0) {
+        return;
+    }
+    for (int i = 0; i < n_emitted; ++i) {
+        const int32_t tok = emitted_tokens[i];
+        if (tok < 0 || tok >= (int32_t) cache.draft_short_g2l.size()) continue;
+        const bool missed = (cache.draft_short_g2l[(size_t) tok] < 0);
+        if (missed) {
+            admit_shortlist_token(cache, w, tok, /*upload_map=*/true);
+        }
+        ++cache.draft_short_obs;
+        // Track rolling miss rate after initial warm-in; if a stream continually
+        // emits unseen out-of-shortlist IDs (>10% rolling miss rate), fall back
+        // to full draft_output for the rest of this request so acceptance never
+        // erodes the 4x-8x draft-head bandwidth savings. Use alpha=0.02 post-warmup
+        // (~50-token horizon) so isolated hits/misses do not cause false fallback.
+        const double alpha = (cache.draft_short_obs <= 16) ? (1.0 / (double) cache.draft_short_obs) : 0.02;
+        cache.draft_short_miss_ema = (1.0 - alpha) * cache.draft_short_miss_ema + alpha * (missed ? 1.0 : 0.0);
+        if (cache.draft_short_obs >= 24 && cache.draft_short_miss_ema > 0.10) {
+            cache.draft_short_active = false;
+            return;
+        }
+    }
 }
 
 size_t nemochonk_snapshot_actual_bytes(const NemochonkSnapshot & s) {
@@ -1069,6 +1673,11 @@ bool adopt_nemochonk_snapshot(const NemochonkCache & ref_cache,
                               int last_tok,
                               NemochonkSnapshot & out) {
     if (!ctx || !buf) return false;
+    if (!ref_cache.ctx || !ref_cache.buf || ref_cache.n_layer <= 0 ||
+        ref_cache.k.size() != (size_t) ref_cache.n_layer) {
+        std::fprintf(stderr, "[nemochonk] snapshot adopt rejected: cache not allocated\n");
+        return false;
+    }
     if (cur_pos < 0 || cur_pos > ref_cache.max_ctx) {
         std::fprintf(stderr,
                      "[nemochonk] snapshot adopt rejected: position %d out of range (max_ctx=%d)\n",
@@ -1076,7 +1685,6 @@ bool adopt_nemochonk_snapshot(const NemochonkCache & ref_cache,
         return false;
     }
     const int n_layer = ref_cache.n_layer;
-    if (n_layer <= 0) return false;
 
     NemochonkSnapshot tmp;
     tmp.k.assign(n_layer, nullptr);
@@ -1219,19 +1827,26 @@ bool adopt_nemochonk_snapshot(const NemochonkCache & ref_cache,
     }
 
     if (ok) {
-        if (ref_cache.mtp_k != nullptr) {
+        const bool live_has_mtp = ref_cache.mtp_k != nullptr;
+        const bool expect_mtp_tensors = ref_cache.model_has_mtp || live_has_mtp;
+        if (expect_mtp_tensors) {
+            const ggml_tensor * mtp_k_ref = live_has_mtp ? ref_cache.mtp_k : first_non_null(ref_cache.k, ref_cache.n_layer);
+            const ggml_tensor * mtp_v_ref = live_has_mtp ? ref_cache.mtp_v : first_non_null(ref_cache.v, ref_cache.n_layer);
+            const ggml_tensor * mtp_idx_ref = live_has_mtp ? ref_cache.mtp_indexer_k : first_non_null(ref_cache.indexer_k, ref_cache.n_layer);
             const int64_t expected_mtp_rows = std::max<int64_t>(1, mtp_tokens);
             const int64_t expected_embd_rows = std::max<int64_t>(1, meta_n_embd);
-            if (!ref_cache.mtp_v || !ref_cache.mtp_indexer_k) {
+            if (live_has_mtp && (!ref_cache.mtp_v || !ref_cache.mtp_indexer_k)) {
                 ok = false; why = "incomplete live cache MTP tensors";
-            } else if (mtp_tokens > ref_cache.mtp_max_ctx) {
+            } else if (!mtp_k_ref || !mtp_v_ref || !mtp_idx_ref) {
+                ok = false; why = "missing reference attention tensors for MTP layout";
+            } else if (live_has_mtp && mtp_tokens > ref_cache.mtp_max_ctx) {
                 ok = false; why = "mtp_tokens exceeds cache mtp_max_ctx";
             } else if (!tmp.mtp_k_snap || !tmp.mtp_v_snap || !tmp.mtp_idx_snap ||
                        !tmp.pending_h_snap) {
                 ok = false; why = "missing MTP tensors";
-            } else if (!same_row_layout(tmp.mtp_k_snap, ref_cache.mtp_k) ||
-                       !same_row_layout(tmp.mtp_v_snap, ref_cache.mtp_v) ||
-                       !same_row_layout(tmp.mtp_idx_snap, ref_cache.mtp_indexer_k) ||
+            } else if (!same_row_layout(tmp.mtp_k_snap, mtp_k_ref) ||
+                       !same_row_layout(tmp.mtp_v_snap, mtp_v_ref) ||
+                       !same_row_layout(tmp.mtp_idx_snap, mtp_idx_ref) ||
                        tmp.mtp_k_snap->ne[1] != expected_mtp_rows ||
                        tmp.mtp_v_snap->ne[1] != expected_mtp_rows ||
                        tmp.mtp_idx_snap->ne[1] != expected_mtp_rows) {

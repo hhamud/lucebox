@@ -915,6 +915,14 @@ int Qwen35BatchEngine::checkpoint_index(PrefixStoreRef checkpoint) const {
     return (int)checkpoint.id - 1;
 }
 
+bool Qwen35BatchEngine::clear_idle_slot(int slot) {
+    (void)slot;
+    // Idle paged slots hold no per-slot GPU state to clear; warm GPU prefix
+    // blocks are pinned per RAM checkpoint and released via RAM clear /
+    // discard_prefix_store().
+    return false;
+}
+
 void Qwen35BatchEngine::append_live_slots(
         std::vector<ModelBackend::MemoryReport::LiveSlot> & out) const {
     const int cap = max_context();
@@ -1317,6 +1325,20 @@ bool Qwen35BatchEngine::slot_committed_history(
     out.assign(seq.sample_history.begin(),
                seq.sample_history.begin() + seq.cur_pos);
     return true;
+}
+
+int Qwen35BatchEngine::slot_prefilled_tokens(int slot) const {
+    if (!slots_.is_active(slot)) return 0;
+    if (slot < static_cast<int>(slot_images_.size()) && slot_images_[(size_t)slot].payload) {
+        return 0;
+    }
+    const Qwen35Slot & s = slots_.slot(slot);
+    if (s.parked() || !s.staged_tokens.empty() ||
+        s.cur_pos <= 0 || s.cur_pos >= s.prompt_len ||
+        s.cur_pos > static_cast<int>(s.sample_history.size())) {
+        return 0;
+    }
+    return s.cur_pos;
 }
 
 PrefixStoreEvent Qwen35BatchEngine::capture_slot_prefix(

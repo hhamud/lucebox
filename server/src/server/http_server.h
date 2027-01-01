@@ -1094,7 +1094,8 @@ private:
         const std::vector<int32_t> & prompt,
         const std::vector<int32_t> & generated,
         const std::vector<int32_t> & canonical,
-        const KvLease & cache);
+        const KvLease & cache,
+        bool background = false);
     // Without a chat codec: remember a tool-call turn in tool memory as the
     // text of its generated `tokens`, with the text the generation prompt
     // opened it with, so the next stateless request renders the turn as it was
@@ -1293,7 +1294,7 @@ private:
 
     // Job queue.
     void enqueue(ServerJob * job);
-    ServerJob * dequeue();
+    ServerJob * dequeue(BatchEngine * engine = nullptr);
     bool has_pending_jobs();
 
     // Members.
@@ -1447,6 +1448,7 @@ private:
     std::unique_ptr<ResidencyOp> startup_release_;   // --swap-start released, nobody waits on it
     mutable std::mutex residency_info_mu_;
     nlohmann::json residency_info_;            // GET /v1/residency, refreshed by the serving thread
+    std::vector<size_t> last_residency_bytes_; // serving thread: tracks runtime workspace growth
     void handle_residency_request(SocketHandle fd, const std::string & method, const std::string & body);
     bool run_residency_op(ResidencyOp & op);          // client thread: queue it and wait
     void unlink_residency_op_locked(ResidencyOp ** link);   // queue_mu_ held: takes *link out of the queue
@@ -1458,11 +1460,51 @@ private:
     void service_residency_ops(bool releases_only = false);
     bool ensure_resident(std::string & error);        // serving thread
     bool residency_release(const std::vector<int> & gpus, std::string & error);  // serving thread
+    void publish_residency_snapshot(const ModelBackend::Residency & r,
+                                    const char * last_event, double seconds,
+                                    const std::string & error);
     void refresh_residency(const char * last_event = nullptr, double seconds = 0.0,
                            const std::string & error = std::string());
+    void refresh_residency_bytes();                   // serving thread: publish byte changes without rebudgeting
     bool residency_blocks_admission_locked() const {  // queue_mu_ held
         return residency_head_ != nullptr || residency_released_.load(std::memory_order_acquire);
     }
+
+    // ── Cache control: inspect and clear GPU / RAM / disk KV entries ──
+    struct CacheClearRequest {
+        std::vector<int> gpu_slots;
+        std::vector<int> ram_slots;
+        std::vector<std::string> deleted_disk_paths;
+        bool clear_idle_gpu = false;
+        bool clear_ram = false;
+        bool include_pinned = false;
+    };
+    struct CacheClearResult {
+        std::vector<int> gpu_cleared;
+        std::vector<int> gpu_skipped_busy;
+        std::vector<int> ram_freed;
+        std::vector<int> ram_skipped;
+        uint64_t ram_freed_bytes = 0;
+    };
+    struct CacheClearOp {
+        CacheClearRequest req;
+        CacheClearResult result;
+        bool done = false;
+        bool running = false;
+        CacheClearOp * next = nullptr;
+    };
+    CacheClearOp * cache_op_head_ = nullptr;   // guarded by queue_mu_
+    CacheClearOp * cache_op_tail_ = nullptr;
+    std::condition_variable cache_op_cv_;      // with queue_mu_: an op finished
+    std::atomic<bool> has_batch_engine_{false};
+    bool run_cache_clear_op(const CacheClearRequest & req,
+                            CacheClearResult & out,
+                            int timeout_ms = 15000);
+    void unlink_cache_op_locked(CacheClearOp ** link);
+    void cancel_queued_cache_ops();
+    void service_cache_ops(BatchEngine * engine = nullptr);
+    json cache_entries_json() const;
+    void handle_cache_clear_request(SocketHandle fd, const std::string & body);
     void fail_unstarted_job(ServerJob * job, const std::string & message);
     // Keep the RAM prefix budget within both swap-group memory availability and
     // any finite backend snapshot allowance (even in standalone serving).
